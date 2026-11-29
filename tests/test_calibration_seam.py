@@ -1263,12 +1263,21 @@ def test_aci_exact_trajectory_and_vcpi_reactive_lag() -> None:
     )
     assert vcpi.current_scale("ZN=F", horizon_step=1) is None
 
-    # Exact 2-step VCPI causal EWMA scale literal (ewma_lambda=0.94, q50=-6.0):
-    # Step 1: y=-5.0 -> r_0 = 1.0 -> v_1 = 1.0 -> sigma_1 = 1.0
-    # Step 2: y=-2.0 -> r_1 = 4.0 -> v_2 = 0.94*1.0 + 0.06*16.0 = 1.90 -> sigma_2 = sqrt(1.90)
+    # Exact 2-step VCPI causal EWMA scale literal (ewma_lambda=0.94, q10=-7, q50=-6, q90=-5):
+    # Cold-start causal raw-spread prior: sigma_0 = (q90 - q10) / (2 * 1.2815515655446004)
+    #   = 1.0 / 1.2815515655446004 -> v_0 = sigma_0^2 = 0.6088745603774325
+    # Step 1: y=-5.0 -> r_0 = 1.0 -> v_1 = 0.94*v_0 + 0.06*1.0 -> sigma_1 = sqrt(v_1)
+    # Step 2: y=-2.0 -> r_1 = 4.0 -> v_2 = 0.94*v_1 + 0.06*16.0 -> sigma_2 = sqrt(v_2)
+    z_q90 = 1.2815515655446004
+    v_0 = (1.0 / z_q90) ** 2
+    v_1_expected = 0.94 * v_0 + 0.06 * 1.0
+    v_2_expected = 0.94 * v_1_expected + 0.06 * 16.0
+
     t3 = t0 + timedelta(hours=3)
     b3 = _make_bundle(panel_id="aci_traj", origin_ts=t3, symbols=("ZN=F",), values=raw_1)
     vcpi.calibrate(b3, horizon_regimes=("CALM",))
+    # current_scale remains None until first valid settled observe()
+    assert vcpi.current_scale("ZN=F", horizon_step=1) is None
     vcpi.observe(
         SettledOutcome(
             origin_ts=t3,
@@ -1280,7 +1289,11 @@ def test_aci_exact_trajectory_and_vcpi_reactive_lag() -> None:
             regime_bucket="CALM",
         )
     )
-    assert math.isclose(vcpi.current_scale("ZN=F", horizon_step=1) or 0.0, 1.0, abs_tol=1e-12)
+    assert math.isclose(
+        vcpi.current_scale("ZN=F", horizon_step=1) or 0.0,
+        math.sqrt(v_1_expected),
+        abs_tol=1e-12,
+    )
     assert vcpi.current_scale("ZN=F", horizon_step=2) is None
 
     t4 = t0 + timedelta(hours=4)
@@ -1298,7 +1311,9 @@ def test_aci_exact_trajectory_and_vcpi_reactive_lag() -> None:
         )
     )
     assert math.isclose(
-        vcpi.current_scale("ZN=F", horizon_step=1) or 0.0, math.sqrt(1.90), abs_tol=1e-12
+        vcpi.current_scale("ZN=F", horizon_step=1) or 0.0,
+        math.sqrt(v_2_expected),
+        abs_tol=1e-12,
     )
 
     # --- Part 2: Strict h=1 vs h=2 horizon isolation for both ACI and VCPI ---
@@ -1325,6 +1340,20 @@ def test_aci_exact_trajectory_and_vcpi_reactive_lag() -> None:
     iso_run = _make_forecast_run(panel=iso_panel, bundles=iso_bundles, horizon=2)
     empty_cal = MacroCalendar(events=(), schema_version="1.0")
 
+    iso_vals_clean_h2 = np.empty((1, 2, 9), dtype=np.float64)
+    iso_vals_clean_h2[0, 0, :] = _linear_deciles(-6.0, -4.05)  # h=1: identical to iso_vals
+    iso_vals_clean_h2[0, 1, :] = _linear_deciles(-6.0, -4.05)  # h=2: no +4.00 shock
+    iso_bundles_clean_h2 = [
+        _make_bundle(
+            panel_id=iso_panel.spec.panel_id,
+            origin_ts=ts,
+            symbols=("ZN=F",),
+            values=iso_vals_clean_h2,
+        )
+        for ts in iso_ts[:6]
+    ]
+    iso_run_clean_h2 = _make_forecast_run(panel=iso_panel, bundles=iso_bundles_clean_h2, horizon=2)
+
     for policy in (
         ACICalibrator(alpha=0.10, gamma=0.05, window=250, two_sided=True),
         VCPICalibrator(alpha=0.10, ewma_lambda=0.94, window=250, two_sided=True),
@@ -1332,23 +1361,36 @@ def test_aci_exact_trajectory_and_vcpi_reactive_lag() -> None:
         iso_cal = OnlineCalibrationEngine.run(
             iso_run, panel=iso_panel, calendar=empty_cal, calibrator=policy
         )
-        # Step 1: only h=1 has settled (+0.05); h=2 is still unsettled -> unchanged at -8.0!
-        assert math.isclose(
-            float(iso_cal.bundles[1].calibrated_values[0, 0, -1]), -4.0, abs_tol=1e-9
+        iso_cal_clean_h2 = OnlineCalibrationEngine.run(
+            iso_run_clean_h2, panel=iso_panel, calendar=empty_cal, calibrator=policy
         )
+        # Step 1: only h=1 has settled (+0.05); h=2 is still unsettled -> unchanged at -8.0!
+        assert float(iso_cal.bundles[1].calibrated_values[0, 0, -1]) > -4.05
         assert math.isclose(
             float(iso_cal.bundles[1].calibrated_values[0, 1, -1]), -8.0, abs_tol=1e-9
         )
-        # Step 2: h=2 settled (+4.00); h=1 MUST remain -4.0 (zero bleed from h=2!)
-        assert math.isclose(
-            float(iso_cal.bundles[2].calibrated_values[0, 0, -1]), -4.0, abs_tol=1e-9
-        )
-        assert math.isclose(
-            float(iso_cal.bundles[2].calibrated_values[0, 1, -1]), -4.0, abs_tol=1e-9
-        )
-        # Verify quantile monotonicity across every bundle & horizon
-        for cb in iso_cal.bundles:
-            assert bool(np.all(cb.calibrated_values[..., 1:] >= cb.calibrated_values[..., :-1]))
+        # Step 2: h=2 settled (+4.00) -> h=2 shifts up strongly while h=1 is bit-identical to
+        # the run without h=2's +4.00 shock (proving zero cross-horizon contamination!).
+        assert float(iso_cal.bundles[2].calibrated_values[0, 1, -1]) >= -4.0
+        for b_shock, b_clean in zip(iso_cal.bundles, iso_cal_clean_h2.bundles, strict=True):
+            np.testing.assert_array_equal(
+                b_shock.calibrated_values[:, 0, :],
+                b_clean.calibrated_values[:, 0, :],
+            )
+            assert bool(
+                np.all(b_shock.calibrated_values[..., 1:] >= b_shock.calibrated_values[..., :-1])
+            )
+
+        if isinstance(policy, ACICalibrator):
+            assert math.isclose(
+                float(iso_cal.bundles[1].calibrated_values[0, 0, -1]), -4.0, abs_tol=1e-9
+            )
+            assert math.isclose(
+                float(iso_cal.bundles[2].calibrated_values[0, 0, -1]), -4.0, abs_tol=1e-9
+            )
+            assert math.isclose(
+                float(iso_cal.bundles[2].calibrated_values[0, 1, -1]), -4.0, abs_tol=1e-9
+            )
 
     # --- Part 3: Reactive 1h lag (ACI & VCPI) vs Proactive catch (ECC) on an isolated shock ---
     # Stream structure (90 contiguous hours, horizon=1, raw q10=-7.0, q50=-6.0, q90=-5.0):
@@ -1487,4 +1529,70 @@ def test_aci_exact_trajectory_and_vcpi_reactive_lag() -> None:
         )
     )
     assert math.isclose(aci_clip.current_alpha("ZN=F", horizon_step=1), 0.005, abs_tol=1e-12)
+
+
+def test_vcpi_cold_start_median_hit_no_explosion_h1_and_h2() -> None:
+    """Regression: exact median hit y_0 == q50_0 must never collapse VCPI scale on h=1 or h=2."""
+    start = datetime(2026, 9, 14, 0, 0, tzinfo=UTC)
+    # Bar 0 (h=1 target) & Bar 1 (h=2 target of origin 0) both hit q50=-6.0 exactly,
+    # followed by +0.5 misses above q90_raw=-5.0 (y=-4.5) on subsequent bars.
+    y_vals = np.array([-6.0, -6.0, -4.5, -4.5, -4.5, -4.5, -4.5, -4.5], dtype=np.float64)
+    timestamps = [start + timedelta(hours=i) for i in range(len(y_vals))]
+    panel = _make_panel(
+        panel_id="cme_vcpi_cold_start_guard",
+        symbols=("NG=F",),
+        timestamps=timestamps,
+        log_rv_by_symbol={"NG=F": y_vals},
+    )
+    empty_cal = MacroCalendar(events=(), schema_version="1.0")
+    raw_spread = np.broadcast_to(_linear_deciles(-7.0, -5.0), (1, 2, 9)).copy()
+    raw_zero_width = np.full((1, 2, 9), -6.0, dtype=np.float64)
+
+    for label, raw_vals, two_sided in (
+        ("two_sided_spread", raw_spread, True),
+        ("one_sided_spread", raw_spread, False),
+        ("degenerate_zero_width", raw_zero_width, True),
+    ):
+        bundles = [
+            _make_bundle(
+                panel_id=panel.spec.panel_id,
+                origin_ts=ts,
+                symbols=("NG=F",),
+                values=raw_vals,
+            )
+            for ts in timestamps[:6]
+        ]
+        run = _make_forecast_run(panel=panel, bundles=bundles, horizon=2)
+        cal_run = OnlineCalibrationEngine.run(
+            run,
+            panel=panel,
+            calendar=empty_cal,
+            calibrator=VCPICalibrator(
+                alpha=0.10,
+                ewma_lambda=0.94,
+                window=250,
+                min_scale=1e-4,
+                two_sided=two_sided,
+            ),
+        )
+        for step_idx, cb in enumerate(cal_run.bundles):
+            for h_idx in (0, 1):
+                deciles = cb.calibrated_values[0, h_idx, :]
+                q10_raw = float(raw_vals[0, h_idx, 0])
+                q90_raw = float(raw_vals[0, h_idx, -1])
+                q10_cal = float(deciles[0])
+                q90_cal = float(deciles[-1])
+                assert bool(np.all(np.isfinite(deciles))), f"{label} step={step_idx} h={h_idx + 1}"
+                assert bool(np.all(deciles[1:] >= deciles[:-1])), (
+                    f"{label} step={step_idx} h={h_idx + 1} violated monotonicity"
+                )
+                assert abs(q90_cal - q90_raw) < 5.0, (
+                    f"{label} step={step_idx} h={h_idx + 1} q90 exploded: "
+                    f"raw={q90_raw}, cal={q90_cal}"
+                )
+                assert abs(q10_cal - q10_raw) < 5.0, (
+                    f"{label} step={step_idx} h={h_idx + 1} q10 exploded: "
+                    f"raw={q10_raw}, cal={q10_cal}"
+                )
+
 

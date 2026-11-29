@@ -22,6 +22,7 @@ _ALL_MACRO_BUCKET: str = "ALL_MACRO"
 _ENERGY_BUCKETS: frozenset[str] = frozenset({"EIA_OIL", "EIA_GAS"})
 _NON_MACRO_POOL_BUCKETS: frozenset[str] = frozenset({"CALM", "EIA_OIL", "EIA_GAS"})
 _QUANTILE_MATCH_ATOL: float = 1e-9
+_NORMAL_Q90_Z: float = 1.2815515655446004
 
 
 def _find_quantile_index(quantiles: tuple[float, ...], target_level: float) -> int:
@@ -692,7 +693,8 @@ class VCPICalibrator:
 
     Tracks a per-``(asset, horizon_step)`` causal EWMA variance ``v_t`` of squared median
     residuals ``r_t^2 = (y_t - q50_raw_t)^2`` with scale
-    ``sigma_t = sqrt(max(v_t, min_scale^2))``, maintains rolling normalized conformity scores
+    ``sigma_t = sqrt(max(v_t, min_scale^2))`` (seeded causally on cold start from the raw
+    forecast quantile spread), maintains rolling normalized conformity scores
     ``(y_t - q90_raw_t) / sigma_t`` (and symmetrically ``(q10_raw_t - y_t) / sigma_t`` when
     ``two_sided=True``), and shifts quantiles by ``sigma_t * Q_{1 - alpha}``.
     """
@@ -745,7 +747,7 @@ class VCPICalibrator:
                     int,
                     int | None,
                     np.ndarray,
-                    tuple[float | None, ...],
+                    tuple[float, ...],
                 ]
             ],
         ] = {}
@@ -779,6 +781,25 @@ class VCPICalibrator:
         if var is None:
             return None
         return math.sqrt(max(var, self._min_scale_sq))
+
+    def _prior_sigma(
+        self,
+        raw_row: np.ndarray,
+        *,
+        q_hi_idx: int,
+        q_med_idx: int,
+        q_lo_idx: int | None,
+    ) -> float:
+        """Derive a strictly causal cold-start scale prior from raw forecast quantile spread."""
+        q_hi_raw = float(raw_row[q_hi_idx])
+        q_med_raw = float(raw_row[q_med_idx])
+        if self._two_sided and q_lo_idx is not None:
+            q_lo_raw = float(raw_row[q_lo_idx])
+            if q_hi_raw > q_lo_raw:
+                return max((q_hi_raw - q_lo_raw) / (2.0 * _NORMAL_Q90_Z), self._min_scale)
+        if q_hi_raw > q_med_raw:
+            return max((q_hi_raw - q_med_raw) / _NORMAL_Q90_Z, self._min_scale)
+        return max(1.0, self._min_scale)
 
     def current_scale(self, symbol: str, horizon_step: int = 1) -> float | None:
         """Return the current causal EWMA volatility scale for (symbol, horizon_step), or None."""
@@ -824,17 +845,24 @@ class VCPICalibrator:
                     f"horizon_regimes[{h_idx}] must be a non-empty str, got {bucket!r}"
                 )
             horizon_step = h_idx + 1
-            issued_sigmas: list[float | None] = []
+            issued_sigmas: list[float] = []
 
             for a_idx, sym in enumerate(bundle.symbols):
                 key = (sym, horizon_step)
                 sigma = self._scale_for(key)
-                issued_sigmas.append(sigma)
 
                 if sigma is None:
+                    issued_sigma = self._prior_sigma(
+                        bundle.values[a_idx, h_idx, :],
+                        q_hi_idx=q_hi_idx,
+                        q_med_idx=q_med_idx,
+                        q_lo_idx=q_lo_idx,
+                    )
+                    issued_sigmas.append(issued_sigma)
                     delta_hi = 0.0
                     delta_lo: float | None = 0.0 if self._two_sided else None
                 else:
+                    issued_sigmas.append(sigma)
                     scores_hi = self._upper_scores.get(key)
                     delta_hi = (
                         sigma * _finite_sample_conformal_quantile(scores_hi, self._alpha)
@@ -916,29 +944,18 @@ class VCPICalibrator:
 
             prev_var = self._ewma_var.get(key)
             issued_sigma = issued_sigmas[p_idx]
-            if prev_var is None:
-                # Cold start: seed EWMA variance from the first valid settled residual.
-                self._ewma_var[key] = r_sq
-                sigma_norm = math.sqrt(max(r_sq, self._min_scale_sq))
-            else:
-                # Strictly causal: normalize using forecast-time scale, then update EWMA variance.
-                sigma_norm = (
-                    issued_sigma
-                    if issued_sigma is not None
-                    else math.sqrt(max(prev_var, self._min_scale_sq))
-                )
-                self._ewma_var[key] = (
-                    self._ewma_lambda * prev_var + (1.0 - self._ewma_lambda) * r_sq
-                )
+            v_base = issued_sigma * issued_sigma if prev_var is None else prev_var
+            # Strictly causal: normalize using forecast-time scale, then update EWMA variance.
+            self._ewma_var[key] = self._ewma_lambda * v_base + (1.0 - self._ewma_lambda) * r_sq
 
             q_hi_raw = float(raw_slice[p_idx, q_hi_idx])
-            s_hi = (y - q_hi_raw) / sigma_norm
+            s_hi = (y - q_hi_raw) / issued_sigma
             if math.isfinite(s_hi):
                 self._append_score(self._upper_scores, key, s_hi)
 
             if self._two_sided and q_lo_idx is not None:
                 q_lo_raw = float(raw_slice[p_idx, q_lo_idx])
-                s_lo = (q_lo_raw - y) / sigma_norm
+                s_lo = (q_lo_raw - y) / issued_sigma
                 if math.isfinite(s_lo):
                     self._append_score(self._lower_scores, key, s_lo)
 
