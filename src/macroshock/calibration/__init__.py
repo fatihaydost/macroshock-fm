@@ -17,10 +17,16 @@ from macroshock.calibration._metrics import (
     RegimeMixingError,
     evaluate,
 )
-from macroshock.calibration._policies import ECCCalibrator, NativeCalibrator
+from macroshock.calibration._policies import (
+    ACICalibrator,
+    ECCCalibrator,
+    NativeCalibrator,
+    VCPICalibrator,
+)
 
 __all__ = [
     "EVENT_PRECEDENCE",
+    "ACICalibrator",
     "CalibratedBundle",
     "CalibratedRun",
     "Calibrator",
@@ -31,6 +37,7 @@ __all__ = [
     "RegimeMetrics",
     "RegimeMixingError",
     "SettledOutcome",
+    "VCPICalibrator",
     "evaluate",
     "resolve_regime_bucket",
 ]

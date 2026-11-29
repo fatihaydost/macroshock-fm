@@ -1,4 +1,4 @@
-"""Horizon-keyed online conformal calibration policies (Native and two-sided ECC)."""
+"""Horizon-keyed online conformal calibration policies (Native, ACI, VCPI, and two-sided ECC)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import math
 from collections import deque
 from collections.abc import Mapping
 from datetime import datetime
+from typing import Literal
 
 import numpy as np
 
@@ -404,5 +405,549 @@ class ECCCalibrator:
             shrinkage_k=self._shrinkage_k,
             two_sided=self._two_sided,
             max_window=self._max_window,
+            name=self._name,
+        )
+
+
+def _validate_alpha_and_two_sided(alpha: float, two_sided: bool) -> float:
+    """Validate two_sided bool and finite alpha within (0, 0.5) or (0, 1.0)."""
+    if not isinstance(two_sided, bool):
+        raise ValueError(f"two_sided must be a bool, got {two_sided!r}")
+    if isinstance(alpha, bool) or not isinstance(alpha, int | float):
+        raise ValueError(f"alpha must be a float, got {alpha!r}")
+    alpha_f = float(alpha)
+    upper_bound = 0.5 if two_sided else 1.0
+    if not math.isfinite(alpha_f) or not (0.0 < alpha_f < upper_bound):
+        raise ValueError(f"alpha must be strictly in (0, {upper_bound}), got {alpha!r}")
+    return alpha_f
+
+
+def _validate_horizon_step(horizon_step: int) -> None:
+    if isinstance(horizon_step, bool) or not isinstance(horizon_step, int) or horizon_step < 1:
+        raise ValueError(f"horizon_step must be an int >= 1, got {horizon_step!r}")
+
+
+class ACICalibrator:
+    """Reactive Adaptive Conformal Inference (Gibbs & Candes 2021), horizon-keyed per (asset, h).
+
+    Maintains an adaptive miscoverage target ``alpha_t`` and rolling window of raw conformity
+    scores per ``(asset, horizon_step)``. On ``observe()``, evaluates miscoverage against the
+    calibrated bound issued at ``calibrate()`` and updates
+    ``alpha_{t+1} = clip(alpha_t + gamma * (alpha - err_t), alpha_min, alpha_max)``.
+    """
+
+    def __init__(
+        self,
+        alpha: float = 0.10,
+        gamma: float = 0.05,
+        window: int = 250,
+        alpha_min: float = 0.005,
+        alpha_max: float = 0.50,
+        two_sided: bool = True,
+        *,
+        name: str | None = None,
+    ) -> None:
+        alpha_f = _validate_alpha_and_two_sided(alpha, two_sided)
+        if isinstance(gamma, bool) or not isinstance(gamma, int | float):
+            raise ValueError(f"gamma must be a finite float >= 0, got {gamma!r}")
+        gamma_f = float(gamma)
+        if not math.isfinite(gamma_f) or gamma_f < 0.0:
+            raise ValueError(f"gamma must be a finite float >= 0, got {gamma!r}")
+        if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+            raise ValueError(f"window must be an int >= 1, got {window!r}")
+        if isinstance(alpha_min, bool) or not isinstance(alpha_min, int | float):
+            raise ValueError(f"alpha_min must be a finite float, got {alpha_min!r}")
+        if isinstance(alpha_max, bool) or not isinstance(alpha_max, int | float):
+            raise ValueError(f"alpha_max must be a finite float, got {alpha_max!r}")
+        alpha_min_f = float(alpha_min)
+        alpha_max_f = float(alpha_max)
+        if not (
+            math.isfinite(alpha_min_f)
+            and math.isfinite(alpha_max_f)
+            and 0.0 <= alpha_min_f <= alpha_f <= alpha_max_f <= 1.0
+        ):
+            raise ValueError(
+                f"Expected 0 <= alpha_min ({alpha_min!r}) <= alpha ({alpha!r}) "
+                f"<= alpha_max ({alpha_max!r}) <= 1"
+            )
+        if name is not None and (not isinstance(name, str) or not name):
+            raise ValueError(f"name must be None or a non-empty str, got {name!r}")
+
+        self._alpha: float = alpha_f
+        self._gamma: float = gamma_f
+        self._window: int = window
+        self._alpha_min: float = alpha_min_f
+        self._alpha_max: float = alpha_max_f
+        self._two_sided: bool = two_sided
+        self._name: str = "aci" if name is None else name
+
+        # Keyed strictly by (asset, horizon_step)
+        self._upper_alpha: dict[tuple[str, int], float] = {}
+        self._lower_alpha: dict[tuple[str, int], float] = {}
+        self._upper_scores: dict[tuple[str, int], deque[float]] = {}
+        self._lower_scores: dict[tuple[str, int], deque[float]] = {}
+        # FIFO pending (symbols, q_hi_idx, q_lo_idx, raw_slice, cal_slice)
+        self._pending: dict[
+            tuple[datetime, datetime, int],
+            deque[tuple[tuple[str, ...], int, int | None, np.ndarray, np.ndarray]],
+        ] = {}
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def alpha(self) -> float:
+        return self._alpha
+
+    @property
+    def gamma(self) -> float:
+        return self._gamma
+
+    @property
+    def window(self) -> int:
+        return self._window
+
+    @property
+    def alpha_min(self) -> float:
+        return self._alpha_min
+
+    @property
+    def alpha_max(self) -> float:
+        return self._alpha_max
+
+    @property
+    def two_sided(self) -> bool:
+        return self._two_sided
+
+    def current_alpha(
+        self,
+        symbol: str,
+        horizon_step: int = 1,
+        *,
+        side: Literal["upper", "lower"] = "upper",
+    ) -> float:
+        """Return the current adaptive miscoverage level for (symbol, horizon_step)."""
+        _validate_horizon_step(horizon_step)
+        if side == "upper":
+            return self._upper_alpha.get((symbol, horizon_step), self._alpha)
+        if side == "lower":
+            if not self._two_sided:
+                raise ValueError("Lower-side alpha is unavailable when two_sided=False")
+            return self._lower_alpha.get((symbol, horizon_step), self._alpha)
+        raise ValueError(f"side must be 'upper' or 'lower', got {side!r}")
+
+    def _append_score(
+        self,
+        store: dict[tuple[str, int], deque[float]],
+        key: tuple[str, int],
+        value: float,
+    ) -> None:
+        buf = store.get(key)
+        if buf is None:
+            buf = deque(maxlen=self._window)
+            store[key] = buf
+        buf.append(value)
+
+    def calibrate(
+        self,
+        bundle: ForecastBundle,
+        *,
+        horizon_regimes: tuple[str, ...],
+    ) -> CalibratedBundle:
+        horizon = len(bundle.target_hours)
+        if len(horizon_regimes) != horizon:
+            raise ValueError(
+                f"len(horizon_regimes) ({len(horizon_regimes)}) does not match "
+                f"bundle horizon ({horizon})"
+            )
+
+        q_hi_idx = _find_quantile_index(bundle.quantiles, 1.0 - self._alpha)
+        q_lo_idx = (
+            _find_quantile_index(bundle.quantiles, self._alpha) if self._two_sided else None
+        )
+
+        calibrated = np.empty_like(bundle.values, dtype=np.float64)
+        for h_idx in range(horizon):
+            bucket = horizon_regimes[h_idx]
+            if not isinstance(bucket, str) or not bucket:
+                raise ValueError(
+                    f"horizon_regimes[{h_idx}] must be a non-empty str, got {bucket!r}"
+                )
+            horizon_step = h_idx + 1
+
+            for a_idx, sym in enumerate(bundle.symbols):
+                key = (sym, horizon_step)
+                scores_hi = self._upper_scores.get(key)
+                alpha_hi = self._upper_alpha.get(key, self._alpha)
+                delta_hi = (
+                    _finite_sample_conformal_quantile(scores_hi, alpha_hi) if scores_hi else 0.0
+                )
+
+                if self._two_sided:
+                    scores_lo = self._lower_scores.get(key)
+                    alpha_lo = self._lower_alpha.get(key, self._alpha)
+                    delta_lo: float | None = (
+                        _finite_sample_conformal_quantile(scores_lo, alpha_lo)
+                        if scores_lo
+                        else 0.0
+                    )
+                else:
+                    delta_lo = None
+
+                calibrated[a_idx, h_idx, :] = _apply_shifted_quantiles(
+                    bundle.values[a_idx, h_idx, :],
+                    q_hi_idx=q_hi_idx,
+                    delta_hi=delta_hi,
+                    q_lo_idx=q_lo_idx,
+                    delta_lo=delta_lo,
+                )
+
+            target_dt = _dt64_to_utc_datetime(bundle.target_hours[h_idx])
+            pending_key = (bundle.origin_ts, target_dt, horizon_step)
+            pending_entry = (
+                bundle.symbols,
+                q_hi_idx,
+                q_lo_idx,
+                bundle.values[:, h_idx, :].copy(),
+                calibrated[:, h_idx, :].copy(),
+            )
+            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+
+        return CalibratedBundle(
+            forecast=bundle,
+            calibrated_values=calibrated,
+            policy_name=self._name,
+            warmup_used=False,
+        )
+
+    def observe(self, outcome: SettledOutcome) -> None:
+        pending_key = (outcome.origin_ts, outcome.target_hour, outcome.horizon_step)
+        entries = self._pending.get(pending_key)
+        if not entries:
+            raise KeyError(
+                f"No pending calibrated forecast for origin_ts={outcome.origin_ts.isoformat()}, "
+                f"target_hour={outcome.target_hour.isoformat()}, "
+                f"horizon_step={outcome.horizon_step}; call calibrate() before observe()."
+            )
+        pending_symbols, q_hi_idx, q_lo_idx, raw_slice, cal_slice = entries.popleft()
+        if not entries:
+            del self._pending[pending_key]
+
+        sym_to_pending_idx = {sym: idx for idx, sym in enumerate(pending_symbols)}
+        missing = [s for s in outcome.symbols if s not in sym_to_pending_idx]
+        if missing:
+            raise ValueError(
+                f"SettledOutcome symbols {missing} were not present in calibrated forecast"
+            )
+
+        h_step = outcome.horizon_step
+        for out_idx, sym in enumerate(outcome.symbols):
+            if not bool(outcome.hygiene_ok[out_idx]):
+                continue
+            y = float(outcome.realized[out_idx])
+            if not math.isfinite(y):
+                continue
+
+            p_idx = sym_to_pending_idx[sym]
+            key = (sym, h_step)
+
+            q_hi_raw = float(raw_slice[p_idx, q_hi_idx])
+            q_hi_cal = float(cal_slice[p_idx, q_hi_idx])
+            s_hi = y - q_hi_raw
+            if math.isfinite(s_hi):
+                self._append_score(self._upper_scores, key, s_hi)
+                err_hi = 1.0 if y > q_hi_cal else 0.0
+                alpha_prev = self._upper_alpha.get(key, self._alpha)
+                alpha_next = alpha_prev + self._gamma * (self._alpha - err_hi)
+                self._upper_alpha[key] = min(self._alpha_max, max(self._alpha_min, alpha_next))
+
+            if self._two_sided and q_lo_idx is not None:
+                q_lo_raw = float(raw_slice[p_idx, q_lo_idx])
+                q_lo_cal = float(cal_slice[p_idx, q_lo_idx])
+                s_lo = q_lo_raw - y
+                if math.isfinite(s_lo):
+                    self._append_score(self._lower_scores, key, s_lo)
+                    err_lo = 1.0 if y < q_lo_cal else 0.0
+                    alpha_prev_lo = self._lower_alpha.get(key, self._alpha)
+                    alpha_next_lo = alpha_prev_lo + self._gamma * (self._alpha - err_lo)
+                    self._lower_alpha[key] = min(
+                        self._alpha_max, max(self._alpha_min, alpha_next_lo)
+                    )
+
+    def clone_fresh(self) -> ACICalibrator:
+        return ACICalibrator(
+            alpha=self._alpha,
+            gamma=self._gamma,
+            window=self._window,
+            alpha_min=self._alpha_min,
+            alpha_max=self._alpha_max,
+            two_sided=self._two_sided,
+            name=self._name,
+        )
+
+
+class VCPICalibrator:
+    """Reactive causal EWMA volatility-scaled conformal calibrator, horizon-keyed per (asset, h).
+
+    Tracks a per-``(asset, horizon_step)`` causal EWMA variance ``v_t`` of squared median
+    residuals ``r_t^2 = (y_t - q50_raw_t)^2`` with scale
+    ``sigma_t = sqrt(max(v_t, min_scale^2))``, maintains rolling normalized conformity scores
+    ``(y_t - q90_raw_t) / sigma_t`` (and symmetrically ``(q10_raw_t - y_t) / sigma_t`` when
+    ``two_sided=True``), and shifts quantiles by ``sigma_t * Q_{1 - alpha}``.
+    """
+
+    def __init__(
+        self,
+        alpha: float = 0.10,
+        ewma_lambda: float = 0.94,
+        window: int = 250,
+        min_scale: float = 1e-4,
+        two_sided: bool = True,
+        *,
+        name: str | None = None,
+    ) -> None:
+        alpha_f = _validate_alpha_and_two_sided(alpha, two_sided)
+        if isinstance(ewma_lambda, bool) or not isinstance(ewma_lambda, int | float):
+            raise ValueError(f"ewma_lambda must be a finite float in [0, 1), got {ewma_lambda!r}")
+        lam_f = float(ewma_lambda)
+        if not math.isfinite(lam_f) or not (0.0 <= lam_f < 1.0):
+            raise ValueError(f"ewma_lambda must be a finite float in [0, 1), got {ewma_lambda!r}")
+        if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+            raise ValueError(f"window must be an int >= 1, got {window!r}")
+        if isinstance(min_scale, bool) or not isinstance(min_scale, int | float):
+            raise ValueError(f"min_scale must be a finite float > 0, got {min_scale!r}")
+        min_scale_f = float(min_scale)
+        if not math.isfinite(min_scale_f) or min_scale_f <= 0.0:
+            raise ValueError(f"min_scale must be a finite float > 0, got {min_scale!r}")
+        if name is not None and (not isinstance(name, str) or not name):
+            raise ValueError(f"name must be None or a non-empty str, got {name!r}")
+
+        self._alpha: float = alpha_f
+        self._ewma_lambda: float = lam_f
+        self._window: int = window
+        self._min_scale: float = min_scale_f
+        self._min_scale_sq: float = min_scale_f * min_scale_f
+        self._two_sided: bool = two_sided
+        self._name: str = "vcpi" if name is None else name
+
+        # Keyed strictly by (asset, horizon_step)
+        self._ewma_var: dict[tuple[str, int], float] = {}
+        self._upper_scores: dict[tuple[str, int], deque[float]] = {}
+        self._lower_scores: dict[tuple[str, int], deque[float]] = {}
+        # FIFO pending (symbols, q_hi_idx, q_med_idx, q_lo_idx, raw_slice, issued_sigmas)
+        self._pending: dict[
+            tuple[datetime, datetime, int],
+            deque[
+                tuple[
+                    tuple[str, ...],
+                    int,
+                    int,
+                    int | None,
+                    np.ndarray,
+                    tuple[float | None, ...],
+                ]
+            ],
+        ] = {}
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def alpha(self) -> float:
+        return self._alpha
+
+    @property
+    def ewma_lambda(self) -> float:
+        return self._ewma_lambda
+
+    @property
+    def window(self) -> int:
+        return self._window
+
+    @property
+    def min_scale(self) -> float:
+        return self._min_scale
+
+    @property
+    def two_sided(self) -> bool:
+        return self._two_sided
+
+    def _scale_for(self, key: tuple[str, int]) -> float | None:
+        var = self._ewma_var.get(key)
+        if var is None:
+            return None
+        return math.sqrt(max(var, self._min_scale_sq))
+
+    def current_scale(self, symbol: str, horizon_step: int = 1) -> float | None:
+        """Return the current causal EWMA volatility scale for (symbol, horizon_step), or None."""
+        _validate_horizon_step(horizon_step)
+        return self._scale_for((symbol, horizon_step))
+
+    def _append_score(
+        self,
+        store: dict[tuple[str, int], deque[float]],
+        key: tuple[str, int],
+        value: float,
+    ) -> None:
+        buf = store.get(key)
+        if buf is None:
+            buf = deque(maxlen=self._window)
+            store[key] = buf
+        buf.append(value)
+
+    def calibrate(
+        self,
+        bundle: ForecastBundle,
+        *,
+        horizon_regimes: tuple[str, ...],
+    ) -> CalibratedBundle:
+        horizon = len(bundle.target_hours)
+        if len(horizon_regimes) != horizon:
+            raise ValueError(
+                f"len(horizon_regimes) ({len(horizon_regimes)}) does not match "
+                f"bundle horizon ({horizon})"
+            )
+
+        q_hi_idx = _find_quantile_index(bundle.quantiles, 1.0 - self._alpha)
+        q_med_idx = _find_quantile_index(bundle.quantiles, 0.50)
+        q_lo_idx = (
+            _find_quantile_index(bundle.quantiles, self._alpha) if self._two_sided else None
+        )
+
+        calibrated = np.empty_like(bundle.values, dtype=np.float64)
+        for h_idx in range(horizon):
+            bucket = horizon_regimes[h_idx]
+            if not isinstance(bucket, str) or not bucket:
+                raise ValueError(
+                    f"horizon_regimes[{h_idx}] must be a non-empty str, got {bucket!r}"
+                )
+            horizon_step = h_idx + 1
+            issued_sigmas: list[float | None] = []
+
+            for a_idx, sym in enumerate(bundle.symbols):
+                key = (sym, horizon_step)
+                sigma = self._scale_for(key)
+                issued_sigmas.append(sigma)
+
+                if sigma is None:
+                    delta_hi = 0.0
+                    delta_lo: float | None = 0.0 if self._two_sided else None
+                else:
+                    scores_hi = self._upper_scores.get(key)
+                    delta_hi = (
+                        sigma * _finite_sample_conformal_quantile(scores_hi, self._alpha)
+                        if scores_hi
+                        else 0.0
+                    )
+                    if self._two_sided:
+                        scores_lo = self._lower_scores.get(key)
+                        delta_lo = (
+                            sigma * _finite_sample_conformal_quantile(scores_lo, self._alpha)
+                            if scores_lo
+                            else 0.0
+                        )
+                    else:
+                        delta_lo = None
+
+                calibrated[a_idx, h_idx, :] = _apply_shifted_quantiles(
+                    bundle.values[a_idx, h_idx, :],
+                    q_hi_idx=q_hi_idx,
+                    delta_hi=delta_hi,
+                    q_lo_idx=q_lo_idx,
+                    delta_lo=delta_lo,
+                )
+
+            target_dt = _dt64_to_utc_datetime(bundle.target_hours[h_idx])
+            pending_key = (bundle.origin_ts, target_dt, horizon_step)
+            pending_entry = (
+                bundle.symbols,
+                q_hi_idx,
+                q_med_idx,
+                q_lo_idx,
+                bundle.values[:, h_idx, :].copy(),
+                tuple(issued_sigmas),
+            )
+            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+
+        return CalibratedBundle(
+            forecast=bundle,
+            calibrated_values=calibrated,
+            policy_name=self._name,
+            warmup_used=False,
+        )
+
+    def observe(self, outcome: SettledOutcome) -> None:
+        pending_key = (outcome.origin_ts, outcome.target_hour, outcome.horizon_step)
+        entries = self._pending.get(pending_key)
+        if not entries:
+            raise KeyError(
+                f"No pending calibrated forecast for origin_ts={outcome.origin_ts.isoformat()}, "
+                f"target_hour={outcome.target_hour.isoformat()}, "
+                f"horizon_step={outcome.horizon_step}; call calibrate() before observe()."
+            )
+        pending_symbols, q_hi_idx, q_med_idx, q_lo_idx, raw_slice, issued_sigmas = entries.popleft()
+        if not entries:
+            del self._pending[pending_key]
+
+        sym_to_pending_idx = {sym: idx for idx, sym in enumerate(pending_symbols)}
+        missing = [s for s in outcome.symbols if s not in sym_to_pending_idx]
+        if missing:
+            raise ValueError(
+                f"SettledOutcome symbols {missing} were not present in calibrated forecast"
+            )
+
+        h_step = outcome.horizon_step
+        for out_idx, sym in enumerate(outcome.symbols):
+            if not bool(outcome.hygiene_ok[out_idx]):
+                continue
+            y = float(outcome.realized[out_idx])
+            if not math.isfinite(y):
+                continue
+
+            p_idx = sym_to_pending_idx[sym]
+            key = (sym, h_step)
+
+            q_med_raw = float(raw_slice[p_idx, q_med_idx])
+            r_sq = (y - q_med_raw) ** 2
+            if not math.isfinite(r_sq):
+                continue
+
+            prev_var = self._ewma_var.get(key)
+            issued_sigma = issued_sigmas[p_idx]
+            if prev_var is None:
+                # Cold start: seed EWMA variance from the first valid settled residual.
+                self._ewma_var[key] = r_sq
+                sigma_norm = math.sqrt(max(r_sq, self._min_scale_sq))
+            else:
+                # Strictly causal: normalize using forecast-time scale, then update EWMA variance.
+                sigma_norm = (
+                    issued_sigma
+                    if issued_sigma is not None
+                    else math.sqrt(max(prev_var, self._min_scale_sq))
+                )
+                self._ewma_var[key] = (
+                    self._ewma_lambda * prev_var + (1.0 - self._ewma_lambda) * r_sq
+                )
+
+            q_hi_raw = float(raw_slice[p_idx, q_hi_idx])
+            s_hi = (y - q_hi_raw) / sigma_norm
+            if math.isfinite(s_hi):
+                self._append_score(self._upper_scores, key, s_hi)
+
+            if self._two_sided and q_lo_idx is not None:
+                q_lo_raw = float(raw_slice[p_idx, q_lo_idx])
+                s_lo = (q_lo_raw - y) / sigma_norm
+                if math.isfinite(s_lo):
+                    self._append_score(self._lower_scores, key, s_lo)
+
+    def clone_fresh(self) -> VCPICalibrator:
+        return VCPICalibrator(
+            alpha=self._alpha,
+            ewma_lambda=self._ewma_lambda,
+            window=self._window,
+            min_scale=self._min_scale,
+            two_sided=self._two_sided,
             name=self._name,
         )

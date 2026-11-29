@@ -30,6 +30,7 @@ from macroshock.market_panel.encoders import (
     CovariateEncoder,
     EncodedCovariates,
     HoDFourierEncoder,
+    SignedRampEncoder,
     _datetime_to_epoch_seconds,
 )
 from macroshock.market_panel.feeds import (
@@ -629,6 +630,7 @@ __all__ = [
     "PanelSpec",
     "RawOHLCVFrame",
     "ScheduleKind",
+    "SignedRampEncoder",
     "TargetKind",
     "UnderfillPolicy",
     "UnderfilledContextError",

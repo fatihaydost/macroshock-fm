@@ -31,6 +31,7 @@ from macroshock.market_panel import (
     MixedScheduleError,
     OHLCVFeed,
     PanelSpec,
+    SignedRampEncoder,
     UnderfilledContextError,
     VariateLimitError,
     YahooCMEFeed,
@@ -1170,4 +1171,213 @@ def test_extract_window_ffill_policy_underfill_and_expanding_mode() -> None:
     assert exp_win.past_targets.shape == (2, 34)
     assert exp_win.past_hygiene.shape == (2, 34)
     assert np.all(np.isfinite(exp_win.past_targets))
+
+
+def test_binary_spike_encoder_explicit_families_and_validation() -> None:
+    """Verify explicit families subset ordering and invalid/duplicate family rejection."""
+    cal_full = load_calendar(CALENDAR_PATH, tier="full_12")
+    subset_encoder = BinarySpikeEncoder(families=("NFP", "FOMC"))
+    assert subset_encoder.name == "binary_spike"
+
+    probe_ts = np.array(
+        [
+            "2026-12-04T13:00:00",  # NFP shock_hour
+            "2026-12-09T19:00:00",  # FOMC shock_hour
+            "2026-12-10T13:00:00",  # CPI shock_hour (excluded from subset)
+        ],
+        dtype="datetime64[s]",
+    )
+    encoded = subset_encoder.encode(
+        probe_ts,
+        origin_ts=datetime(2026, 12, 1, 0, 0, tzinfo=UTC),
+        calendar=cal_full,
+    )
+    assert encoded.channel_names == ("hod_sin", "hod_cos", "spike_NFP", "spike_FOMC")
+    assert encoded.values.shape == (3, 4)
+    assert np.array_equal(encoded.values[:, 2], np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    assert np.array_equal(encoded.values[:, 3], np.array([0.0, 1.0, 0.0], dtype=np.float32))
+
+    with pytest.raises(ValueError, match="Unknown event families"):
+        BinarySpikeEncoder(families=("FOMC", "BOJ"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicates"):
+        BinarySpikeEncoder(families=("FOMC", "FOMC"))
+
+
+def test_signed_ramp_exact_values_prefix_invariance_and_variate_cap() -> None:
+    """Seam S2: verify full_12 calendar, SignedRampEncoder math, prefix invariance & variate cap."""
+    # --- Part 1: Verified full_12 calendar preserves exact 294 tier1_core events & excludes BOJ ---
+    cal_t1 = load_calendar(CALENDAR_PATH, tier="tier1_core")
+    cal_full = load_calendar(CALENDAR_PATH, tier="full_12")
+    assert len(cal_t1.events) == 294
+    assert {ev.event_family for ev in cal_t1.events} == {
+        "FOMC",
+        "CPI",
+        "NFP",
+        "EIA_OIL",
+        "EIA_GAS",
+    }
+
+    expected_full_12 = {
+        "FOMC",
+        "CPI",
+        "NFP",
+        "EIA_OIL",
+        "EIA_GAS",
+        "PCE",
+        "PPI",
+        "ISM_MFG",
+        "RETAIL_SALES",
+        "ECB",
+        "BOE",
+        "UST_AUCTION",
+    }
+    assert {ev.event_family for ev in cal_full.events} == expected_full_12
+    assert all(ev.event_family != "BOJ" for ev in cal_full.events)
+    assert len(cal_full.events) > len(cal_t1.events)
+
+    by_id = {ev.event_id: ev for ev in cal_full.events}
+    # Verify official DST and post-shutdown schedule anchors across all 7 added families
+    assert by_id["2026-09-10_ECB"].scheduled_utc == datetime(2026, 9, 10, 12, 15, tzinfo=UTC)
+    assert by_id["2026-09-10_ECB"].shock_hour == datetime(2026, 9, 10, 12, 0, tzinfo=UTC)
+    assert by_id["2026-10-29_ECB"].scheduled_utc == datetime(2026, 10, 29, 13, 15, tzinfo=UTC)
+    assert by_id["2026-10-29_ECB"].shock_hour == datetime(2026, 10, 29, 13, 0, tzinfo=UTC)
+    assert by_id["2026-09-17_BOE"].scheduled_utc == datetime(2026, 9, 17, 11, 0, tzinfo=UTC)
+    assert by_id["2026-11-05_BOE"].scheduled_utc == datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
+    assert by_id["2026-01-22_PCE"].scheduled_utc == datetime(2026, 1, 22, 15, 0, tzinfo=UTC)
+    assert by_id["2026-12-23_PCE"].scheduled_utc == datetime(2026, 12, 23, 13, 30, tzinfo=UTC)
+    assert by_id["2025-05-15_PPI"].scheduled_utc == datetime(2025, 5, 15, 12, 30, tzinfo=UTC)
+    assert by_id["2026-12-15_PPI"].scheduled_utc == datetime(2026, 12, 15, 13, 30, tzinfo=UTC)
+    assert by_id["2026-01-05_ISM_MFG"].scheduled_utc == datetime(2026, 1, 5, 15, 0, tzinfo=UTC)
+    assert by_id["2026-12-01_ISM_MFG"].scheduled_utc == datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    assert by_id["2026-08-14_RETAIL_SALES"].scheduled_utc == datetime(
+        2026, 8, 14, 12, 30, tzinfo=UTC
+    )
+    assert by_id["2026-12-16_RETAIL_SALES"].scheduled_utc == datetime(
+        2026, 12, 16, 13, 30, tzinfo=UTC
+    )
+    ust_10y = by_id["2026-12-08_UST_AUCTION_10Y"]
+    ust_30y = by_id["2026-12-10_UST_AUCTION_30Y"]
+    assert ust_10y.scheduled_utc == datetime(2026, 12, 8, 18, 0, tzinfo=UTC)
+    assert ust_10y.known_before_utc == ust_10y.scheduled_utc - timedelta(days=7)
+    assert ust_30y.scheduled_utc == datetime(2026, 12, 10, 18, 0, tzinfo=UTC)
+    assert ust_30y.known_before_utc == ust_30y.scheduled_utc - timedelta(days=7)
+    assert by_id["2026-12-17_ECB"].known_before_utc == by_id[
+        "2026-12-17_ECB"
+    ].scheduled_utc - timedelta(days=30)
+
+    # --- Part 2: SignedRampEncoder protocol, validation, and cell_id-safe name ---
+    encoder = SignedRampEncoder()
+    assert isinstance(encoder, CovariateEncoder)
+    assert encoder.name == "signed_ramp"
+    custom_encoder = SignedRampEncoder(tau_hours=12.0, radius_hours=24.0)
+    assert custom_encoder.name != encoder.name
+    assert "12" in custom_encoder.name and "24" in custom_encoder.name
+
+    with pytest.raises(ValueError, match="tau_hours"):
+        SignedRampEncoder(tau_hours=0.0)
+    with pytest.raises(ValueError, match="radius_hours"):
+        SignedRampEncoder(radius_hours=-1.0)
+    with pytest.raises(ValueError, match="Unknown event families"):
+        SignedRampEncoder(families=("BOJ",))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicates"):
+        SignedRampEncoder(families=("CPI", "CPI"))
+
+    # --- Part 3: Exact piecewise formula literals & equidistant upcoming tie-break ---
+    dec_fomc = by_id["2026-12-09_FOMC"]  # shock_hour = 2026-12-09T19:00:00Z
+    fomc_single = MacroCalendar(events=(dec_fomc,), schema_version="1.0.0")
+    t_star = dec_fomc.shock_hour
+    offsets_h = (-49, -48, -6, 0, 6, 48, 49)
+    probe_grid = np.array(
+        [
+            np.datetime64(int((t_star + timedelta(hours=dt)).timestamp()), "s")
+            for dt in offsets_h
+        ],
+        dtype="datetime64[s]",
+    )
+
+    origin_known = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    encoded = encoder.encode(probe_grid, origin_ts=origin_known, calendar=fomc_single)
+    assert isinstance(encoded, EncodedCovariates)
+    assert encoded.values.dtype == np.float32
+    assert encoded.channel_names == ("hod_sin", "hod_cos", "ramp_FOMC")
+    assert encoded.values.shape == (len(offsets_h), 3)
+
+    ramp_col = encoded.values[:, 2]
+    assert math.isclose(float(ramp_col[0]), 0.0, abs_tol=1e-7)  # dt = -49h
+    assert math.isclose(float(ramp_col[1]), -0.00033546, abs_tol=1e-6)  # dt = -48h (-e^-8)
+    assert math.isclose(float(ramp_col[2]), -0.36787944, abs_tol=1e-6)  # dt = -6h (-e^-1)
+    assert math.isclose(float(ramp_col[3]), 1.0, abs_tol=1e-7)  # dt = 0h
+    assert math.isclose(float(ramp_col[4]), 0.36787944, abs_tol=1e-6)  # dt = +6h (+e^-1)
+    assert math.isclose(float(ramp_col[5]), 0.00033546, abs_tol=1e-6)  # dt = +48h (+e^-8)
+    assert math.isclose(float(ramp_col[6]), 0.0, abs_tol=1e-7)  # dt = +49h
+
+    # Prefix Invariance: encode(grid[:k], origin_ts=o) == encode(grid, origin_ts=o)[:k]
+    for k in (0, 1, 3, 5, len(probe_grid)):
+        prefix_enc = encoder.encode(probe_grid[:k], origin_ts=origin_known, calendar=fomc_single)
+        assert prefix_enc.channel_names == encoded.channel_names
+        assert np.array_equal(prefix_enc.values, encoded.values[:k])
+
+    # known_before_utc guard: masked 1s before known_before_utc, visible at exact boundary
+    before_known = encoder.encode(
+        probe_grid,
+        origin_ts=dec_fomc.known_before_utc - timedelta(seconds=1),
+        calendar=fomc_single,
+    )
+    assert before_known.channel_names == encoded.channel_names
+    assert np.array_equal(before_known.values[:, 2], np.zeros(len(probe_grid), dtype=np.float32))
+    at_known = encoder.encode(
+        probe_grid,
+        origin_ts=dec_fomc.known_before_utc,
+        calendar=fomc_single,
+    )
+    assert np.array_equal(at_known.values, encoded.values)
+
+    # Equidistant tie-break: two events 12h apart -> midpoint picks upcoming event (dt = -6h)
+    t_ev1 = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    t_ev2 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    tie_cal = MacroCalendar(
+        events=(
+            MacroEvent("ev1", "FOMC", t_ev1, t_ev1, t_ev1 - timedelta(days=30), "test"),
+            MacroEvent("ev2", "FOMC", t_ev2, t_ev2, t_ev2 - timedelta(days=30), "test"),
+        ),
+        schema_version="1.0.0",
+    )
+    mid_ts = np.array(["2026-12-01T06:00:00"], dtype="datetime64[s]")
+    mid_enc = encoder.encode(mid_ts, origin_ts=t_ev1, calendar=tie_cal)
+    assert math.isclose(float(mid_enc.values[0, 2]), -0.36787944, abs_tol=1e-6)
+
+    # --- Part 4: full_12 on 8 CME assets stays strictly at 22 <= 32 variates ---
+    valid_bar = (100.0, 102.0, 99.0, 101.0, 10_000.0)
+    cme_ts = [f"2026-12-09T{h:02d}:00:00Z" for h in range(10, 21)]
+    cme_panel = build_panel(
+        CME_PANEL_SPEC,
+        feed=InMemoryFeed(
+            {
+                sym: _make_ohlcv_frame(cme_ts, [valid_bar] * len(cme_ts))
+                for sym in CME_PANEL_SPEC.symbols
+            }
+        ),
+        start_utc=datetime(2026, 12, 9, 10, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 9, 21, 0, tzinfo=UTC),
+    )
+    win_full_12 = extract_window(
+        cme_panel,
+        origin_ts=datetime(2026, 12, 9, 18, 0, tzinfo=UTC),
+        target="log_rv_gk",
+        context_len=6,
+        horizon=2,
+        calendar=cal_full,
+        encoder=encoder,
+        live_mode=True,
+    )
+    assert len(win_full_12.symbols) == 8
+    assert len(win_full_12.covariate_names) == 14  # 2 HoD + 12 full_12 ramp channels
+    assert len(win_full_12.symbols) + len(win_full_12.covariate_names) == 22 <= 32
+    assert win_full_12.past_covariates.shape == (14, 6)
+    assert win_full_12.future_covariates.shape == (14, 2)
+    fomc_ch = win_full_12.covariate_names.index("ramp_FOMC")
+    # origin=18:00Z -> h=1 is 18:00Z (dt=-1h -> -exp(-1/6)), h=2 is 19:00Z (dt=0 -> 1.0)
+    assert math.isclose(float(win_full_12.future_covariates[fomc_ch, 0]), -0.84648172, abs_tol=1e-6)
+    assert math.isclose(float(win_full_12.future_covariates[fomc_ch, 1]), 1.0, abs_tol=1e-7)
+
 

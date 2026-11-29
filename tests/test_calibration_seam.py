@@ -12,6 +12,7 @@ import pytest
 
 from macroshock.calibration import (
     EVENT_PRECEDENCE,
+    ACICalibrator,
     CalibratedBundle,
     CalibratedRun,
     Calibrator,
@@ -22,6 +23,7 @@ from macroshock.calibration import (
     RegimeMetrics,
     RegimeMixingError,
     SettledOutcome,
+    VCPICalibrator,
     evaluate,
     resolve_regime_bucket,
 )
@@ -1150,3 +1152,339 @@ def test_ecc_monotonicity_repair_missing_panel_bars_and_empty_run() -> None:
     # After cold start (1st bar h=1, first 2 bars h=2), ECC shifts q90 up to cover realized y.
     assert e2e_rep_h1.by_regime["CALM"].cov_q90 >= 0.85
     assert e2e_rep_h2.by_regime["CALM"].cov_q90 >= 0.80
+
+
+def test_aci_exact_trajectory_and_vcpi_reactive_lag() -> None:
+    """Seam S5: exact ACI 2-step trajectory, horizon isolation, and ACI/VCPI 1h lag vs ECC."""
+    # --- Part 1: Protocol conformance, validation, and exact ACI 2-step alpha trajectory ---
+    aci = ACICalibrator(
+        alpha=0.10,
+        gamma=0.05,
+        window=250,
+        alpha_min=0.005,
+        alpha_max=0.50,
+        two_sided=True,
+    )
+    vcpi = VCPICalibrator(
+        alpha=0.10,
+        ewma_lambda=0.94,
+        window=250,
+        min_scale=1e-4,
+        two_sided=True,
+    )
+    assert isinstance(aci, Calibrator)
+    assert isinstance(vcpi, Calibrator)
+    assert aci.name == "aci"
+    assert vcpi.name == "vcpi"
+    assert math.isclose(aci.current_alpha("ZN=F", horizon_step=1), 0.10, abs_tol=1e-12)
+    assert vcpi.current_scale("ZN=F", horizon_step=1) is None
+
+    with pytest.raises(ValueError, match="gamma"):
+        ACICalibrator(gamma=-0.01)
+    with pytest.raises(ValueError, match="window"):
+        ACICalibrator(window=0)
+    with pytest.raises(ValueError, match="ewma_lambda"):
+        VCPICalibrator(ewma_lambda=1.0)
+    with pytest.raises(ValueError, match="min_scale"):
+        VCPICalibrator(min_scale=0.0)
+
+    t0 = datetime(2026, 9, 10, 0, 0, tzinfo=UTC)
+    raw_1 = _linear_deciles(-7.0, -5.0)[np.newaxis, np.newaxis, :]
+
+    # Step 1: MISS (y = -4.0 > q90_cal = -5.0) -> alpha_1 = 0.10 + 0.05*(0.10 - 1.0) = 0.0550
+    b0 = _make_bundle(panel_id="aci_traj", origin_ts=t0, symbols=("ZN=F",), values=raw_1)
+    cb0 = aci.calibrate(b0, horizon_regimes=("CALM",))
+    assert math.isclose(float(cb0.calibrated_values[0, 0, -1]), -5.0, abs_tol=1e-12)
+    aci.observe(
+        SettledOutcome(
+            origin_ts=t0,
+            target_hour=t0,
+            horizon_step=1,
+            symbols=("ZN=F",),
+            realized=np.array([-4.0], dtype=np.float64),
+            hygiene_ok=np.array([True], dtype=bool),
+            regime_bucket="CALM",
+        )
+    )
+    assert math.isclose(aci.current_alpha("ZN=F", horizon_step=1), 0.0550, abs_tol=1e-12)
+    # Lower side hit (-4.0 >= -7.0) -> lower alpha increases to 0.10 + 0.05*0.10 = 0.1050
+    assert math.isclose(
+        aci.current_alpha("ZN=F", horizon_step=1, side="lower"), 0.1050, abs_tol=1e-12
+    )
+    # h=2 state remains completely untouched at initial 0.10!
+    assert math.isclose(aci.current_alpha("ZN=F", horizon_step=2), 0.10, abs_tol=1e-12)
+
+    # Step 2: HIT (y = -4.5 <= q90_cal = -4.0) -> alpha_2 = 0.0550 + 0.05*(0.10 - 0.0) = 0.0600
+    t1 = t0 + timedelta(hours=1)
+    b1 = _make_bundle(panel_id="aci_traj", origin_ts=t1, symbols=("ZN=F",), values=raw_1)
+    cb1 = aci.calibrate(b1, horizon_regimes=("CALM",))
+    assert math.isclose(float(cb1.calibrated_values[0, 0, -1]), -4.0, abs_tol=1e-9)
+    aci.observe(
+        SettledOutcome(
+            origin_ts=t1,
+            target_hour=t1,
+            horizon_step=1,
+            symbols=("ZN=F",),
+            realized=np.array([-4.5], dtype=np.float64),
+            hygiene_ok=np.array([True], dtype=bool),
+            regime_bucket="CALM",
+        )
+    )
+    assert math.isclose(aci.current_alpha("ZN=F", horizon_step=1), 0.0600, abs_tol=1e-12)
+
+    # Masked outcome (hygiene_ok=False) MUST leave ACI alpha and VCPI scale untouched!
+    t2 = t0 + timedelta(hours=2)
+    b2 = _make_bundle(panel_id="aci_traj", origin_ts=t2, symbols=("ZN=F",), values=raw_1)
+    aci.calibrate(b2, horizon_regimes=("CALM",))
+    aci.observe(
+        SettledOutcome(
+            origin_ts=t2,
+            target_hour=t2,
+            horizon_step=1,
+            symbols=("ZN=F",),
+            realized=np.array([99.0], dtype=np.float64),
+            hygiene_ok=np.array([False], dtype=bool),
+            regime_bucket="CALM",
+        )
+    )
+    assert math.isclose(aci.current_alpha("ZN=F", horizon_step=1), 0.0600, abs_tol=1e-12)
+
+    vcpi.calibrate(b2, horizon_regimes=("CALM",))
+    vcpi.observe(
+        SettledOutcome(
+            origin_ts=t2,
+            target_hour=t2,
+            horizon_step=1,
+            symbols=("ZN=F",),
+            realized=np.array([99.0], dtype=np.float64),
+            hygiene_ok=np.array([False], dtype=bool),
+            regime_bucket="CALM",
+        )
+    )
+    assert vcpi.current_scale("ZN=F", horizon_step=1) is None
+
+    # Exact 2-step VCPI causal EWMA scale literal (ewma_lambda=0.94, q50=-6.0):
+    # Step 1: y=-5.0 -> r_0 = 1.0 -> v_1 = 1.0 -> sigma_1 = 1.0
+    # Step 2: y=-2.0 -> r_1 = 4.0 -> v_2 = 0.94*1.0 + 0.06*16.0 = 1.90 -> sigma_2 = sqrt(1.90)
+    t3 = t0 + timedelta(hours=3)
+    b3 = _make_bundle(panel_id="aci_traj", origin_ts=t3, symbols=("ZN=F",), values=raw_1)
+    vcpi.calibrate(b3, horizon_regimes=("CALM",))
+    vcpi.observe(
+        SettledOutcome(
+            origin_ts=t3,
+            target_hour=t3,
+            horizon_step=1,
+            symbols=("ZN=F",),
+            realized=np.array([-5.0], dtype=np.float64),
+            hygiene_ok=np.array([True], dtype=bool),
+            regime_bucket="CALM",
+        )
+    )
+    assert math.isclose(vcpi.current_scale("ZN=F", horizon_step=1) or 0.0, 1.0, abs_tol=1e-12)
+    assert vcpi.current_scale("ZN=F", horizon_step=2) is None
+
+    t4 = t0 + timedelta(hours=4)
+    b4 = _make_bundle(panel_id="aci_traj", origin_ts=t4, symbols=("ZN=F",), values=raw_1)
+    vcpi.calibrate(b4, horizon_regimes=("CALM",))
+    vcpi.observe(
+        SettledOutcome(
+            origin_ts=t4,
+            target_hour=t4,
+            horizon_step=1,
+            symbols=("ZN=F",),
+            realized=np.array([-2.0], dtype=np.float64),
+            hygiene_ok=np.array([True], dtype=bool),
+            regime_bucket="CALM",
+        )
+    )
+    assert math.isclose(
+        vcpi.current_scale("ZN=F", horizon_step=1) or 0.0, math.sqrt(1.90), abs_tol=1e-12
+    )
+
+    # --- Part 2: Strict h=1 vs h=2 horizon isolation for both ACI and VCPI ---
+    iso_start = datetime(2026, 9, 12, 0, 0, tzinfo=UTC)
+    iso_ts = [iso_start + timedelta(hours=i) for i in range(10)]
+    iso_panel = _make_panel(
+        panel_id="cme_reactive_h_iso",
+        symbols=("ZN=F",),
+        timestamps=iso_ts,
+        log_rv_by_symbol={"ZN=F": np.full(len(iso_ts), -4.0, dtype=np.float64)},
+    )
+    iso_vals = np.empty((1, 2, 9), dtype=np.float64)
+    iso_vals[0, 0, :] = _linear_deciles(-6.0, -4.05)  # h=1: s_hi = +0.05
+    iso_vals[0, 1, :] = _linear_deciles(-10.0, -8.0)  # h=2: s_hi = +4.00
+    iso_bundles = [
+        _make_bundle(
+            panel_id=iso_panel.spec.panel_id,
+            origin_ts=ts,
+            symbols=("ZN=F",),
+            values=iso_vals,
+        )
+        for ts in iso_ts[:6]
+    ]
+    iso_run = _make_forecast_run(panel=iso_panel, bundles=iso_bundles, horizon=2)
+    empty_cal = MacroCalendar(events=(), schema_version="1.0")
+
+    for policy in (
+        ACICalibrator(alpha=0.10, gamma=0.05, window=250, two_sided=True),
+        VCPICalibrator(alpha=0.10, ewma_lambda=0.94, window=250, two_sided=True),
+    ):
+        iso_cal = OnlineCalibrationEngine.run(
+            iso_run, panel=iso_panel, calendar=empty_cal, calibrator=policy
+        )
+        # Step 1: only h=1 has settled (+0.05); h=2 is still unsettled -> unchanged at -8.0!
+        assert math.isclose(
+            float(iso_cal.bundles[1].calibrated_values[0, 0, -1]), -4.0, abs_tol=1e-9
+        )
+        assert math.isclose(
+            float(iso_cal.bundles[1].calibrated_values[0, 1, -1]), -8.0, abs_tol=1e-9
+        )
+        # Step 2: h=2 settled (+4.00); h=1 MUST remain -4.0 (zero bleed from h=2!)
+        assert math.isclose(
+            float(iso_cal.bundles[2].calibrated_values[0, 0, -1]), -4.0, abs_tol=1e-9
+        )
+        assert math.isclose(
+            float(iso_cal.bundles[2].calibrated_values[0, 1, -1]), -4.0, abs_tol=1e-9
+        )
+        # Verify quantile monotonicity across every bundle & horizon
+        for cb in iso_cal.bundles:
+            assert bool(np.all(cb.calibrated_values[..., 1:] >= cb.calibrated_values[..., :-1]))
+
+    # --- Part 3: Reactive 1h lag (ACI & VCPI) vs Proactive catch (ECC) on an isolated shock ---
+    # Stream structure (90 contiguous hours, horizon=1, raw q10=-7.0, q50=-6.0, q90=-5.0):
+    # - Bars 0..4: 5 historical FOMC shocks (y=-2.0, s_hi=+3.0) so ECC learns FOMC shift.
+    # - Bars 5..84: 80 calm hours cycling through 20 calm levels so ACI equilibrates near
+    #   alpha_t ~ 0.10 and VCPI EWMA decays completely to calm sigma ~ 1.0.
+    # - Bar 85 (t*): isolated planned FOMC shock (y = -2.0).
+    # - Bar 86 (t* + 1h): calm bar again.
+    start = datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
+    n_bars = 90
+    timestamps = [start + timedelta(hours=i) for i in range(n_bars)]
+    calm_cycle = [
+        -5.40,
+        -5.35,
+        -5.30,
+        -5.25,
+        -5.20,
+        -5.15,
+        -5.10,
+        -5.05,
+        -5.00,
+        -4.95,
+        -4.90,
+        -4.88,
+        -4.85,
+        -4.82,
+        -4.80,
+        -4.78,
+        -4.75,
+        -4.70,
+        -4.65,
+        -4.60,
+    ]
+    t_star_idx = 85
+    shock_indices = [0, 1, 2, 3, 4, t_star_idx]
+
+    y_series = np.empty(n_bars, dtype=np.float64)
+    for i in range(n_bars):
+        y_series[i] = calm_cycle[i % len(calm_cycle)]
+    for idx in shock_indices:
+        y_series[idx] = -2.0  # +3.0 above q90_raw=-5.0, +4.0 above q50_raw=-6.0
+
+    lag_panel = _make_panel(
+        panel_id="cme_reactive_vs_proactive",
+        symbols=("ZN=F",),
+        timestamps=timestamps,
+        log_rv_by_symbol={"ZN=F": y_series},
+    )
+    lag_events = tuple(
+        MacroEvent(
+            event_id=f"fomc_hist_{k}",
+            event_family="FOMC",
+            scheduled_utc=timestamps[idx] + timedelta(minutes=30),
+            shock_hour=timestamps[idx],
+            known_before_utc=timestamps[idx] - timedelta(days=30),
+            source_ref="fed",
+        )
+        for k, idx in enumerate(shock_indices)
+    )
+    lag_cal = MacroCalendar(events=lag_events, schema_version="1.0")
+    lag_bundles = [
+        _make_bundle(
+            panel_id=lag_panel.spec.panel_id,
+            origin_ts=ts,
+            symbols=("ZN=F",),
+            values=raw_1,
+        )
+        for ts in timestamps
+    ]
+    lag_run = _make_forecast_run(panel=lag_panel, bundles=lag_bundles, horizon=1)
+
+    aci_run = OnlineCalibrationEngine.run(
+        lag_run,
+        panel=lag_panel,
+        calendar=lag_cal,
+        calibrator=ACICalibrator(alpha=0.10, gamma=0.05, window=250, two_sided=True),
+    )
+    vcpi_run = OnlineCalibrationEngine.run(
+        lag_run,
+        panel=lag_panel,
+        calendar=lag_cal,
+        calibrator=VCPICalibrator(alpha=0.10, ewma_lambda=0.94, window=250, two_sided=True),
+    )
+    ecc_run = OnlineCalibrationEngine.run(
+        lag_run,
+        panel=lag_panel,
+        calendar=lag_cal,
+        calibrator=ECCCalibrator(alpha=0.10, min_bucket_samples=5, shrinkage_k=3.0, two_sided=True),
+    )
+
+    y_shock = float(y_series[t_star_idx])  # -2.0
+    aci_q90_t = float(aci_run.bundles[t_star_idx].calibrated_values[0, 0, -1])
+    aci_q90_next = float(aci_run.bundles[t_star_idx + 1].calibrated_values[0, 0, -1])
+    vcpi_q90_t = float(vcpi_run.bundles[t_star_idx].calibrated_values[0, 0, -1])
+    vcpi_q90_next = float(vcpi_run.bundles[t_star_idx + 1].calibrated_values[0, 0, -1])
+    ecc_q90_t = float(ecc_run.bundles[t_star_idx].calibrated_values[0, 0, -1])
+    ecc_q90_next = float(ecc_run.bundles[t_star_idx + 1].calibrated_values[0, 0, -1])
+
+    # Reactive ACI misses t* and widens 1 hour LATE at t* + 1h (when market is calm again!)
+    assert y_shock > aci_q90_t
+    assert aci_q90_next > aci_q90_t + 1.0
+
+    # Reactive VCPI misses t* and widens 1 hour LATE at t* + 1h via EWMA residual surge!
+    assert y_shock > vcpi_q90_t
+    assert vcpi_q90_next > vcpi_q90_t + 0.04
+
+    # Proactive ECC catches t* BEFORE it occurs and snaps straight back down at t* + 1h!
+    assert y_shock <= ecc_q90_t
+    assert math.isclose(ecc_q90_t, -2.0, abs_tol=1e-9)
+    assert ecc_q90_next < ecc_q90_t - 2.0
+
+    # Verify two_sided=False leaves q10 untouched for both ACI and VCPI
+    aci_1s = ACICalibrator(alpha=0.10, gamma=0.05, two_sided=False)
+    vcpi_1s = VCPICalibrator(alpha=0.10, ewma_lambda=0.94, two_sided=False)
+    for pol_1s in (aci_1s, vcpi_1s):
+        res_1s = OnlineCalibrationEngine.run(
+            lag_run, panel=lag_panel, calendar=lag_cal, calibrator=pol_1s
+        )
+        assert math.isclose(
+            float(res_1s.bundles[t_star_idx + 1].calibrated_values[0, 0, 0]), -7.0, abs_tol=1e-9
+        )
+
+    # Verify ACI alpha_min / alpha_max clipping bounds
+    aci_clip = ACICalibrator(alpha=0.10, gamma=0.50, alpha_min=0.005, alpha_max=0.50)
+    b_clip = _make_bundle(panel_id="aci_clip", origin_ts=t0, symbols=("ZN=F",), values=raw_1)
+    aci_clip.calibrate(b_clip, horizon_regimes=("CALM",))
+    aci_clip.observe(
+        SettledOutcome(
+            origin_ts=t0,
+            target_hour=t0,
+            horizon_step=1,
+            symbols=("ZN=F",),
+            realized=np.array([-1.0], dtype=np.float64),  # miss -> 0.10 - 0.45 -> clipped to 0.005
+            hygiene_ok=np.array([True], dtype=bool),
+            regime_bucket="CALM",
+        )
+    )
+    assert math.isclose(aci_clip.current_alpha("ZN=F", horizon_step=1), 0.005, abs_tol=1e-12)
+
