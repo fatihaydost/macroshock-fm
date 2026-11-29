@@ -1,5 +1,7 @@
 # MacroShock-FM
 
+[![CI](https://github.com/fatihaydost/macroshock-fm/actions/workflows/ci.yml/badge.svg)](https://github.com/fatihaydost/macroshock-fm/actions/workflows/ci.yml)
+
 Hourly volatility models hit ~90% upper-tail coverage on quiet days, then break down during scheduled Federal Reserve decisions, CPI releases, and Nonfarm Payrolls. MacroShock-FM benchmarks Google's TimesFM 3.0 foundation model zero-shot against supervised tabular baselines (`Log-HAR`, `LightGBM`, L1 `QuantileRegressor`) on hourly intra-bar tail risk (`Garman-Klass`/`Parkinson` `Log-RV` and Amihud `ILaR`) using free CME futures and Binance crypto feeds, paired with proactive event-conditioned conformal calibration (`ECC`) and bar-open SHA-256 live preregistration.
 
 All 48 configurations (208 evaluation reports) run on a single 4 GB RTX 3050 GPU with strict `>= 2026-09-01 UTC` post-release quarantine to prevent pretraining contamination.

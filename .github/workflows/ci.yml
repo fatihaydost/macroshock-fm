@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install locked core and dev dependencies
+        run: uv sync --frozen
+
+      - name: Lint with ruff
+        run: uv run ruff check src tests scripts
+
+      - name: Run offline seam test suite (-W error)
+        run: uv run pytest -m "not live and not gpu" -v -W error
+
+      - name: Verify lazy imports and zero tracked model weights
+        run: |
+          uv run python -c "import sys, macroshock, macroshock.cli, macroshock.reporting; assert 'torch' not in sys.modules and 'matplotlib' not in sys.modules"
+          if git ls-files | grep -iE '(^weights/|\.(safetensors|bin|ckpt|pt)$)'; then
+            echo "ERROR: model weight files must never be committed" >&2
+            exit 1
+          fi
