@@ -19,6 +19,8 @@ All numbers come from `reports/reports.json` and `reports/summary.md`, produced 
 | Supervised `Log-HAR (B0)` (no calendar) | 0.3456 | 0.3954 | 73.9% [68.4, 78.8] | 5.276 | 2.233 | 25.0% | 29.2% | 41.7% |
 | Supervised `QuantileReg + Cal` (L1 `alpha=0.01`) | 0.3619 | 0.4074 | 69.5% [63.8, 74.7] | 5.469 | 2.201 | 25.0% | 25.0% | 41.7% |
 
+![Context-length scaling across strict post-cutoff CME shocks](../reports/context_scaling.png)
+
 ![Covariate encoding ablation comparing Univariate, HoD-only, Binary 0/1, and Signed Ramp](../reports/binary_vs_ramp.png)
 
 ## 2. Calibration comparison (`DenseContiguousGrid`, 1,406 contiguous hours, `h=1`)
