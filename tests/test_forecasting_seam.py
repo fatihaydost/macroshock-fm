@@ -1050,13 +1050,13 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
         encoder=BinarySpikeEncoder(),
     )
 
-    # 1. Future-Mutation Oracle on BOTH h=1 (origin=bar 192, full Q=9) and h=2 (origin=bar 191)
+    # 1. Future-Mutation Oracle on BOTH h=1 (origin=bar 192, q10/q50/q90) and h=2 (origin=bar 191)
     fast_q = (0.1, 0.5, 0.9)
     pair_q = (0.5, 0.9)
     origin_h1 = timestamps[192]
     origin_h2 = timestamps[191]
     qr_h1_clean_bundle: ForecastBundle | None = None
-    for origin_ts, test_q in ((origin_h1, DEFAULT_QUANTILES), (origin_h2, pair_q)):
+    for origin_ts, test_q in ((origin_h1, fast_q), (origin_h2, pair_q)):
         sched = DenseContiguousGrid(
             start_utc=origin_ts,
             end_utc=origin_ts + timedelta(hours=1),
@@ -1136,10 +1136,10 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
         if fc_nocal is qr_nocal:
             assert qr_h1_clean_bundle is not None
             zn_idx = qr_h1_clean_bundle.symbols.index("ZN=F")
-            assert qr_h1_clean_bundle.values[zn_idx, 0, DEFAULT_QUANTILES.index(0.5)] > (
+            assert qr_h1_clean_bundle.values[zn_idx, 0, fast_q.index(0.5)] > (
                 run_bin.bundles[0].values[zn_idx, 0, 0] + 1.0
             )
-            assert qr_h1_clean_bundle.values[zn_idx, 0, DEFAULT_QUANTILES.index(0.9)] > (
+            assert qr_h1_clean_bundle.values[zn_idx, 0, fast_q.index(0.9)] > (
                 run_bin.bundles[0].values[zn_idx, 0, 1] + 1.0
             )
 

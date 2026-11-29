@@ -995,7 +995,7 @@ def _plot_context_scaling(
     dpi: int,
 ) -> Path:
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.4 * n_regimes, 7.2), dpi=dpi)
+    fig = figure_cls(figsize=(6.4 * n_regimes, 7.2), dpi=dpi, layout="constrained")
     fig.suptitle("Context-Length Scaling (All Shocks: Pinball q90 & q90 Coverage)", fontsize=12)
 
     if not active_regimes:
@@ -1088,7 +1088,7 @@ def _plot_context_scaling(
             ax_cov.set_xlabel("Context Length (Hourly Bars)", fontsize=9)
             ax_cov.set_ylim(0.0, 105.0)
             if ax_pb.get_legend_handles_labels()[0]:
-                ax_pb.legend(fontsize=7, loc="upper right")
+                ax_pb.legend(fontsize=7, loc="best")
         elif fallback_entries:
             capped = fallback_entries[:8]
             labels = [_short_label(k, r) for k, r in capped]
@@ -1122,14 +1122,6 @@ def _plot_context_scaling(
                 transform=ax_cov.transAxes,
             )
 
-    fig.subplots_adjust(
-        left=0.10 if n_regimes == 1 else 0.06,
-        right=0.98,
-        top=0.87,
-        bottom=0.10,
-        hspace=0.38,
-        wspace=0.26,
-    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 
@@ -1143,7 +1135,7 @@ def _plot_binary_vs_ramp(
     dpi: int,
 ) -> Path:
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.4 * n_regimes, 7.0), dpi=dpi)
+    fig = figure_cls(figsize=(6.4 * n_regimes, 7.0), dpi=dpi, layout="constrained")
     fig.suptitle("Covariate Encoding Ablation (HoD-only vs Binary 0/1 vs Signed Ramp)", fontsize=12)
 
     if not active_regimes:
@@ -1268,14 +1260,6 @@ def _plot_binary_vs_ramp(
                 transform=ax_cov.transAxes,
             )
 
-    fig.subplots_adjust(
-        left=0.10 if n_regimes == 1 else 0.06,
-        right=0.98,
-        top=0.87,
-        bottom=0.12,
-        hspace=0.40,
-        wspace=0.26,
-    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 
@@ -1289,7 +1273,7 @@ def _plot_calibration_tradeoff(
     dpi: int,
 ) -> Path:
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.4 * n_regimes, 5.2), dpi=dpi)
+    fig = figure_cls(figsize=(6.4 * n_regimes, 5.2), dpi=dpi, layout="constrained")
     fig.suptitle("Calibration Trade-Off: Shock Coverage vs Calm Interval Width", fontsize=12)
 
     if not active_regimes:
@@ -1369,15 +1353,8 @@ def _plot_calibration_tradeoff(
                 transform=ax.transAxes,
             )
         elif ax.get_legend_handles_labels()[0]:
-            ax.legend(fontsize=7.5, loc="lower right")
+            ax.legend(fontsize=7.5, loc="best")
 
-    fig.subplots_adjust(
-        left=0.10 if n_regimes == 1 else 0.06,
-        right=0.98,
-        top=0.85,
-        bottom=0.14,
-        wspace=0.26,
-    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 
@@ -1393,7 +1370,7 @@ def _plot_negative_control_heatmap(
     from matplotlib import colormaps
 
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.8 * n_regimes, 5.6), dpi=dpi)
+    fig = figure_cls(figsize=(6.8 * n_regimes, 5.6), dpi=dpi, layout="constrained")
     fig.suptitle("Asset-Selective Response: FOMC vs EIA & Negative Controls (Cov90 %)", fontsize=12)
 
     if not active_regimes:
@@ -1517,13 +1494,6 @@ def _plot_negative_control_heatmap(
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         cbar.set_label("q90 Coverage (%)", fontsize=8)
 
-    fig.subplots_adjust(
-        left=0.20 if n_regimes == 1 else 0.12,
-        right=0.94,
-        top=0.86,
-        bottom=0.24,
-        wspace=0.42,
-    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 
