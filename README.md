@@ -1,29 +1,83 @@
 # MacroShock-FM
 
-Hourly risk models for financial markets look accurate on quiet days, hitting roughly 92% coverage when nothing is on the calendar, then break down to roughly 31% to 52% during the exact hours when scheduled Federal Reserve decisions, US inflation prints, or payroll reports hit the tape. I built MacroShock-FM to test whether Google's TimesFM 3.0 foundation model can pick up those scheduled shocks from long historical context on free, keyless market data, and whether pairing it with proactive event-conditioned conformal calibration closes the remaining coverage gap without bloating calm-hour risk bands. In a live pilot on a single 4 GB RTX 3050 GPU, giving TimesFM 3.0 a simple binary schedule indicator and scaling its context from 512 to 8,192 hours cut upper-tail pinball loss across all 2026 pilot events by more than half (0.554 to 0.258); on the 8 unseen post-September 2026 shocks, zero-shot `ctx=2048` beat a supervised linear volatility baseline (`0.205` vs `0.275`) on 7 of 8 futures contracts.
+Hourly risk models for financial markets look well-calibrated on quiet days, hitting roughly 90% upper-tail coverage when nothing is on the calendar, then break down during the exact hours when scheduled Federal Reserve decisions, US inflation prints, or payroll reports hit the tape. I built MacroShock-FM to test whether Google's TimesFM 3.0 foundation model can pick up those scheduled shocks zero-shot from long historical context on free, keyless market data, and whether proactive event-conditioned conformal calibration (`ECC`) closes the remaining coverage gap better than reactive baselines (`ACI`, `VCPI`) without inflating calm-hour risk bands.
 
-Before settling on this benchmark, I eliminated several earlier financial forecasting directions on live data because they either chased noisy directional returns, leaked contract rollovers, or depended on paid feeds. MacroShock-FM stays focused on hourly intra-bar tail volatility (`Log-RV`) and illiquidity-at-risk (`ILaR`) using free Yahoo Finance CME continuous futures and Binance perpetual futures, separated by market schedule and guarded against pretraining leakage.
+All 48 benchmark cells (208 strict post-cutoff evaluation reports covering `2026-09-01 UTC` to `2026-11-29 UTC`, zero pretraining contamination) ran end to end on a single 4 GB RTX 3050 laptop GPU with zero out-of-memory errors. On 272 post-cutoff CME asset-shock hours (`Log-RV GK`, `h=1`), adding a simple `0/1` event indicator and scaling context from 512 to 2,048 hours cut TimesFM 3.0 shock `Pinball(q90)` by 41.1% (`0.2578` to `0.1518`, `85.7%` coverage), decisively outperforming two-year expanding `LightGBM` (`0.1993`, `75.0%`) and L1 `QuantileRegressor` (`0.3619`, `69.5%`), while coming within `0.0037` of a two-year supervised `Log-HAR + Calendar` model (`0.1481`, `90.4%`) with 7.9% sharper calm intervals (`2.037` vs `2.212`).
 
-## Pilot findings on an RTX 3050
+Before settling on this benchmark, I dropped several earlier financial forecasting ideas on live data because they either chased noisy directional returns, leaked futures contract rollovers, or required paid data feeds. MacroShock-FM focuses strictly on hourly intra-bar tail volatility (`Log-RV`) and illiquidity-at-risk (`ILaR`) across free Yahoo Finance CME continuous futures and Binance USDT perpetuals, separated by trading schedule and guarded against pretraining leakage.
 
-The numbers below come from the initial RTX 3050 pilot (`timesfm==3.0.2`, `google/timesfm-3.0-pytorch` FP32, 8 CME futures, 67 evaluation windows covering 27 events in 2026 including 8 unseen post-September 2026 releases plus 40 calm control hours). These are pilot measurements; running `macroshock run-matrix` and `macroshock report` writes the full benchmark tables and figures to `reports/`.
+## Strict post-cutoff benchmark results (RTX 3050, 48 cells / 208 reports)
 
-| Model / configuration (pilot, `Log-RV GK`) | All-2026 Shock Pinball(q90) | All-2026 Shock Cov90 | Post-Sep 2026 Shock Pinball(q90) | Post-Sep 2026 Shock Cov90 |
+All tables and figures below come from the full reproducible run saved in [reports/summary.md](reports/summary.md) and [reports/reports.json](reports/reports.json) (`timesfm==3.0.2`, `google/timesfm-3.0-pytorch` FP32, `max_ffill_bars=168`, `2026-09-01T00:00:00Z` to `2026-11-29T11:00:00Z`, strictly post-cutoff). Every `CME 23/5` core cell is evaluated on the exact same common origin set (`210` origins, `n=272` asset-shock hours across `FOMC`, `CPI`, `NFP`, `EIA_OIL`, `EIA_GAS`, plus `n=1,408` calm asset-hours).
+
+### 1. Core `CME 23/5` `Log-RV (GK)` (`h=1`, Native, strict post-cutoff)
+
+| Model / configuration (`tier1_core`, `h=1`) | Shock Pinball(q90) | Shock Mean Pinball | Shock Cov90 (Wilson 95% CI) | Shock Winkler 80% | Calm W(q90-q10) | FOMC Cov90 | CPI Cov90 | NFP Cov90 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Supervised `Log-HAR + Cal (B1)` (expanding) | **0.1481** | **0.2467** | **90.4%** [86.4, 93.4] | **2.839** | 2.212 | 93.8% | 70.8% | 91.7% |
+| TimesFM 3.0 `T3` (Binary `0/1`, `ctx=2048`) | **0.1518** | 0.2590 | 85.7% [81.0, 89.3] | 2.948 | **2.037** | 68.8% | 70.8% | 79.2% |
+| TimesFM 3.0 `T3` (Binary `0/1`, `ctx=8192`) | 0.1547 | 0.2633 | 83.8% [79.0, 87.7] | 2.995 | 2.127 | **81.2%** | 45.8% | 79.2% |
+| TimesFM 3.0 `T3` (`ctx=15360`, `truncate_and_record`) | 0.1562 | 0.2610 | 83.5% [78.6, 87.4] | 2.997 | 2.134 | 75.0% | 45.8% | 83.3% |
+| TimesFM 3.0 `T4` (Signed Ramp, `ctx=8192`) | 0.1660 | 0.2815 | 80.9% [75.8, 85.1] | 3.237 | 2.155 | 81.2% | 41.7% | 79.2% |
+| TimesFM 3.0 `T4` (Signed Ramp, `ctx=2048`) | 0.1677 | 0.2798 | 82.0% [77.0, 86.1] | 3.206 | 2.061 | 62.5% | 66.7% | 75.0% |
+| Supervised `LightGBM + Cal` (expanding) | 0.1993 | 0.3541 | 75.0% [69.5, 79.8] | 3.958 | 2.225 | 50.0% | 33.3% | 54.2% |
+| TimesFM 3.0 `T3` (Binary `0/1`, `ctx=512`) | 0.2578 | 0.3202 | 80.5% [75.4, 84.8] | 4.160 | 2.084 | 18.8% | 45.8% | 66.7% |
+| TimesFM 3.0 `T2` (HoD only, `ctx=8192`) | 0.3183 | 0.3681 | 74.3% [68.8, 79.1] | 4.893 | 2.182 | 25.0% | 29.2% | 50.0% |
+| TimesFM 3.0 `T1` (Univariate, `ctx=8192`) | 0.3358 | 0.3721 | 72.1% [66.4, 77.1] | 5.036 | 2.050 | 25.0% | 29.2% | 45.8% |
+| Supervised `Log-HAR (B0)` (no calendar) | 0.3456 | 0.3954 | 73.9% [68.4, 78.8] | 5.276 | 2.233 | 25.0% | 29.2% | 41.7% |
+| Supervised `QuantileReg + Cal` (L1 `alpha=0.01`) | 0.3619 | 0.4074 | 69.5% [63.8, 74.7] | 5.469 | 2.201 | 25.0% | 25.0% | 41.7% |
+
+![Context-length scaling across strict post-cutoff CME shocks](reports/context_scaling.png)
+
+![Covariate encoding ablation comparing Univariate, HoD-only, Binary 0/1, and Signed Ramp](reports/binary_vs_ramp.png)
+
+### 2. Proactive `ECC-Pure` vs reactive `ACI` and `VCPI` (`DenseContiguousGrid`, 1,406 contiguous post-cutoff hours, `h=1`)
+
+| Base forecaster (`CME 23/5`, `Log-RV GK`) | Calibration policy | Shock Pinball(q90) | Shock Cov90 | Calm Cov90 | Calm W(q90-q10) | FOMC Cov90 | CPI Cov90 | NFP Cov90 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `QuantileReg + Cal` (`r24`) | Native | 0.3620 | 69.5% | 91.0% | 2.250 | 25.0% | 25.0% | 41.7% |
+| `QuantileReg + Cal` (`r24`) | Reactive `ACI` | 0.3734 | 71.3% | 90.3% | 2.345 | 25.0% | 25.0% | 33.3% |
+| `QuantileReg + Cal` (`r24`) | Reactive `VCPI` | 0.3621 | 69.5% | 90.3% | 2.228 | 18.8% | 29.2% | 37.5% |
+| `QuantileReg + Cal` (`r24`) | **Proactive `ECC-Pure`** | **0.1997** (-44.8%) | **79.8%** | 88.9% | **2.181** | **81.2%** | **75.0%** | **66.7%** |
+| `LightGBM + Cal` (`r24`) | Native | 0.2006 | 74.6% | 91.1% | 2.221 | 50.0% | 33.3% | 54.2% |
+| `LightGBM + Cal` (`r24`) | Reactive `ACI` | 0.2239 | 77.2% | 90.2% | 2.185 | 37.5% | 37.5% | 54.2% |
+| `LightGBM + Cal` (`r24`) | Reactive `VCPI` | 0.2057 | 73.9% | 89.9% | 2.105 | 43.8% | 37.5% | 54.2% |
+| `LightGBM + Cal` (`r24`) | **Proactive `ECC-Pure`** | **0.1718** (-14.4%) | **80.5%** | 88.1% | **2.056** | **87.5%** | **79.2%** | **58.3%** |
+| `TimesFM 3.0 T3 @ 2048` | Native | **0.1518** | **85.7%** | 89.9% | **1.976** | 68.8% | 70.8% | 79.2% |
+| `TimesFM 3.0 T3 @ 2048` | Reactive `ACI` | 0.1716 | 83.5% | 90.1% | 2.122 | 62.5% | 75.0% | 66.7% |
+| `TimesFM 3.0 T3 @ 2048` | Reactive `VCPI` | 0.1531 | 85.7% | 90.2% | 2.038 | 68.8% | 70.8% | 75.0% |
+| `TimesFM 3.0 T3 @ 2048` | Proactive `ECC-Pure` | 0.1634 | 84.6% | 89.8% | 2.028 | 68.8% | **83.3%** | 75.0% |
+| `Log-HAR + Cal (B1)` | Native | 0.1481 | 90.4% | 90.6% | 2.212 | 93.8% | 70.8% | 91.7% |
+| `Log-HAR + Cal (B1)` | Reactive `VCPI` | **0.1474** | 90.1% | 90.2% | 2.188 | 93.8% | 70.8% | 87.5% |
+
+![Calibration trade-off comparing Native, ACI, VCPI, and ECC-Pure on dense post-cutoff hours](reports/calibration_tradeoff.png)
+
+![Asset-selective FOMC vs EIA negative-control heatmap](reports/negative_control_heatmap.png)
+
+### 3. Targeted ablations (`ILaR`, `Parkinson`, `full_12`, and `Crypto 24/7` up to strict `ctx=15,360`)
+
+| Ablation slice (`h=1`, strict post-cutoff) | Model / configuration | Shock Pinball(q90) | Shock Cov90 (Wilson 95% CI) | Calm W(q90-q10) |
 | --- | --- | --- | --- | --- |
-| TimesFM 3.0 `T2` (MV + HoD, `ctx=2048`) | 0.601 | 46.8% | 0.789 | 31.2% |
-| TimesFM 3.0 `T3` (MV + Binary 0/1, `ctx=512`) | 0.554 | 54.6% | n/a | n/a |
-| TimesFM 3.0 `T3` (MV + Binary 0/1, `ctx=2048`) | 0.330 | 69.0% | 0.205 | 75.0% |
-| TimesFM 3.0 `T3` (MV + Binary 0/1, `ctx=8192`) | 0.258 | 75.5% | 0.267 | 68.8% |
-| TimesFM 3.0 `T4` (MV + Signed Ramp, `ctx=8192`) | 0.462 | 53.2% | 0.591 | 35.9% |
-| Supervised `B1` (`Log-HAR + HoD + Calendar`) | n/a | 65.6-78.2% | 0.275 | 65.6% |
+| `CME 23/5` `Log-RV (Parkinson)` (`n=272`) | **TimesFM 3.0 `T3 @ 2048` (Native)** | **0.1618** | 85.3% [80.6, 89.0] | **2.153** |
+| `CME 23/5` `Log-RV (Parkinson)` (`n=272`) | Supervised `Log-HAR + Cal (B1)` (Native) | 0.1623 | 89.0% [84.7, 92.2] | 2.310 |
+| `CME 23/5` `ILaR (GK)` (`n=272`) | Supervised `Log-HAR + Cal (B1)` (Native) | **0.0531** | 90.4% [86.4, 93.4] | 0.849 |
+| `CME 23/5` `ILaR (GK)` (`n=272`) | TimesFM 3.0 `T3 @ 8192` (Native) | 0.0662 | 79.4% [74.2, 83.8] | **0.822** |
+| `CME 23/5` `ILaR (GK)` (`n=272`) | TimesFM 3.0 `T4 Ramp @ 8192` (Native) | 0.0772 | 77.6% [72.3, 82.1] | 0.828 |
+| `CME 23/5` `full_12` (`483` events, `n=424`) | Supervised `Log-HAR + Cal (B1)` (Native) | **0.1429** | 90.1% [86.9, 92.6] | 2.207 |
+| `CME 23/5` `full_12` (`483` events, `n=424`) | TimesFM 3.0 `T3 @ 2048` (Native) | 0.1549 | 86.3% [82.7, 89.3] | **2.010** |
+| `CME 23/5` `full_12` (`483` events, `n=424`) | TimesFM 3.0 `T4 Ramp @ 2048` (Native) | 0.1677 | 82.6% [78.6, 85.9] | 2.030 |
+| `Crypto 24/7` `Log-RV (GK)` (`n=68 / 62`) | `T3 @ 2048 -> 8192 -> 15360` (Native) | `0.2958 -> 0.2734 -> 0.2192` | `67.6% -> 72.1% -> 75.8%` | `2.250 -> 2.226 -> 2.194` |
+| `Crypto 24/7` `Log-RV (GK)` (`n=68`) | `T3 @ 8192 + ECC-Pure` (`FOMC 100%`, `CPI 83.3%`) | 0.2459 | 80.9% [70.0, 88.5] | 2.219 |
+| `Crypto 24/7` `ILaR (GK)` (`n=68 / 62`) | `T3 @ 2048 -> 8192 -> 15360` (Native) | `0.0485 -> 0.0458 -> 0.0413` | `82.4% -> 85.3% -> 87.1%` | `0.659 -> 0.655 -> 0.645` |
+| `Crypto 24/7` `ILaR (GK)` (`n=68`) | Supervised `Log-HAR + Cal (B1)` (Native) | **0.0387** | 86.8% [76.7, 92.9] | **0.636** |
 
-Five empirical observations from the pilot shaped the full codebase:
+### Key empirical takeaways
 
-1. Context scaling worked monotonically. At `ctx=512`, the window contained zero FOMC meetings and FOMC `q90` coverage fell to 21.4%. Scaling to `ctx=8192` lifted FOMC coverage to 73.2% (`Pinball(q90)=0.274`) while dynamically widening upper tail spread `W(q90-q50)` by 39% from calm hours (1.06) to FOMC hours (1.48). On the 8 strict post-cutoff shocks at `ctx=2048`, zero-shot `T3` beat supervised `B1` on 7 of 8 CME assets.
-2. Binary `0/1` schedule spikes beat exponential signed ramps by roughly 2x (`0.258 / 75.5%` vs `0.462 / 53.2%` at `ctx=8192`), overturning the ramp preference reported for TabPFN (`arXiv:2604.16988`). Inspecting `timesfm3/torch/model.py` showed why: future covariates pass step-by-step into `pre_transformer_resblock`, where a `0/1` flag produces a sharp `+22` to `+35` standard-deviation post-RevIN impulse on the exact shock hour, whereas exponential ramps leak values between `0.61` and `0.85` into calm pre-event hours (`t-3` to `t-1`).
-3. Neither zero-shot TimesFM 3.0 (`68.8-75.5%`) nor supervised `B1` (`65.6-78.2%`) reached nominal 90% shock coverage on its own, while TimesFM 3.0 slightly over-covered calm hours (`94.1-95.3%`). Rates (`ZN=F`) and FX (`6E=F`) stayed the hardest contracts. This motivated proactive two-sided Event-Conditioned Conformal (`ECC`) calibration alongside reactive `ACI` and `VCPI` baselines.
-4. Illiquidity-at-Risk (`ILaR`, logarithmic realized Amihud price impact) showed a different pattern at `ctx=2048`. The covariate ordering repeated (`T3` Binary `0.124` < `T4` Ramp `0.148` < `T2` HoD `0.160`), and `T3` beat `B1` during calm hours (`0.0514` vs `0.0527`), yet lagged supervised `B1` on shock hours (`0.124 / 63.9%` vs `0.065 / 85.2%`), justifying `ctx=8192` and `ECC` on `ILaR`.
-5. Everything fit inside a consumer 4 GB RTX 3050 with zero out-of-memory errors (`1.32 GB` FP32 weights, `1.56 GB` reserved at `ctx=2048` and `0.72 s/window`, peaking at `3.71-3.81 GB` at `ctx=8192` with `batch=2` and `2.72-3.28 s/window`).
+1. **In-context scaling tracks event frequency.** Without schedule covariates (`T1`, `T2`), TimesFM 3.0 stays flat across context lengths (`0.3358` / `0.3183`). With Binary `0/1` schedule indicators (`T3`), `Pinball(q90)` drops 41.1% from `ctx=512` (`0.2578`) to `ctx=2048` (`0.1518`), while six-weekly `FOMC` coverage climbs monotonically with the number of in-context meetings: `18.8%` (`512`) -> `68.8%` (`2048`) -> `75.0%` (`4096`) -> `81.2%` (`8192`), widening `W(q90-q50)` by `+32.9%` (`1.106` calm to `1.469` FOMC) while keeping `CL=F` and `NG=F` negative controls at `100%` coverage with zero false widening (`1.070` vs `1.077` calm). On `Crypto 24/7`, where 24/7 history supports strict `ctx=15,360` (21 months), `T3` improves monotonically all the way to `15,360` on both `Log-RV` (`0.2958 -> 0.2192`) and `ILaR` (`0.0485 -> 0.0413`).
+2. **Binary `0/1` beats Signed Ramp in 6 of 6 head-to-head ablations.** Across `CME Log-RV` (`2048` and `8192`), `CME ILaR` (`2048` and `8192`), and `full_12` (`2048` and `8192`), sharp `0/1` spikes outperform exponential signed ramps by `3.9%` to `14.2%` on `Pinball(q90)`, reversing the TabPFN ramp heuristic (`arXiv:2604.16988`). Because TimesFM 3.0 routes `values_fcov` step-by-step through `pre_transformer_resblock`, sharp spikes localize cleanly on the exact shock hour whereas exponential ramps bleed into calm pre-event hours.
+3. **Zero-shot TimesFM 3.0 beats `LightGBM` and `QuantileReg`, and stays close to linear `Log-HAR + Cal`.** Standard tree (`LightGBM`, `0.1993`) and L1 linear (`QuantileReg alpha=0.01`, `0.3619`) quantile baselines under-cover rare ~0.2%-frequency shocks because shallow leaves and L1 sparsity shrink rare event indicators. Unpenalized/L2 expanding `Log-HAR + Cal (B1)` remains a strong supervised anchor (`0.1481` on `CME Log-RV GK`, `0.0531` on `CME ILaR`), while zero-shot `T3 @ 2048` edges `B1` on `Parkinson Log-RV` (`0.1618` vs `0.1623`) and produces sharper calm intervals across all CME targets (`2.037` vs `2.212`).
+4. **Proactive `ECC-Pure` outperforms reactive `ACI`/`VCPI`, with a clear cold-start trade-off.** On `DenseContiguousGrid`, reactive `ACI` and `VCPI` react one hour too late for isolated macro spikes and often widen calm intervals (`QuantileReg + ACI`: `0.3620 -> 0.3734`, calm width `2.250 -> 2.345`). Proactive `ECC-Pure` cuts shock `Pinball(q90)` by `44.8%` on `QuantileReg`, `14.4%` on `LightGBM`, and `33.4%` on `T2` while shrinking calm widths. On already well-calibrated models (`T3 @ 2048`, `Log-HAR B1`), a strict 3-month cold-start (`ECC-Pure` with only 2 FOMCs and 3 CPIs since September 1) still lifts under-covered families (`CPI`: `70.8% -> 83.3%` on `T3@2048`, `45.8% -> 66.7%` on `T3@8192`; `Crypto FOMC`: `25% -> 100%`) but introduces small-sample conformal variance when a 1-sample bucket starts with a negative conformity residual (`W=0.00` on `FOMC::CL=F`). This is why MacroShock-FM also ships `--include-pre-cutoff` (`ECC-Warmed`) as a separate sensitivity column and live December 2026 prospective locks.
+5. **Single 4 GB RTX 3050 envelope.** All 48 cells (including strict `ctx=15,360` on `Crypto 24/7` and `truncate_and_record` `ctx=15,360` on `CME 23/5`) completed inside 4 GB VRAM with zero out-of-memory failures (`0.64 s/origin` at `ctx=2048`, `2.37 s/origin` at `ctx=8192`, `~3.9 s/origin` at `ctx=15360`).
 
 ## Architecture
 
@@ -48,7 +102,7 @@ Architectural trade-offs are recorded in five ADRs:
 
 Every design invariant in the benchmark is enforced in code and tested offline:
 
-- Official versioned calendar (`data/macro_calendar_2024_2026.json`): 483 verified ex-ante events across 12 families (`full_12`), with `tier1_core` (`FOMC`, `CPI`, `NFP`, `EIA_OIL`, `EIA_GAS`) and 7 additional families (`PCE`, `PPI`, `ISM_MFG`, `RETAIL_SALES`, `ECB`, `BOE`, `UST_AUCTION`). Bank of Japan (`BOJ`) meetings are excluded because they have no fixed ex-ante UTC release hour; heuristic "first Friday" NFP rules are banned because they missed four 2026 BLS holiday shifts caught during the pilot.
+- Official versioned calendar (`data/macro_calendar_2024_2026.json`): 483 verified ex-ante events across 12 families (`full_12`), with `tier1_core` (`FOMC`, `CPI`, `NFP`, `EIA_OIL`, `EIA_GAS`) and 7 additional families (`PCE`, `PPI`, `ISM_MFG`, `RETAIL_SALES`, `ECB`, `BOE`, `UST_AUCTION`). Live `validate-cal` verifies 160/160 realized CME uplifts (`CPI: 31.2x`, `NFP: 30.3x`, `FOMC: 9.3x`, `EIA_GAS: 1.9x`, `0` flagged). Bank of Japan (`BOJ`) meetings are excluded because they have no fixed ex-ante UTC release hour; heuristic "first Friday" NFP rules are banned because they missed four 2026 BLS holiday shifts caught during the pilot.
 - Schedule separation: `CME 23/5` (`ES=F`, `NQ=F`, `ZN=F`, `GC=F`, `6E=F`, `HG=F`, `CL=F`, `NG=F`) and `Crypto 24/7` (`BTCUSDT`, `ETHUSDT`) never share a grid, preventing weekend padding from corrupting `patch_len=32` attention. Mixing symbols raises `MixedScheduleError`.
 - Roll-gap and timestamp hygiene: Yahoo `=F` continuous futures contained 19 contract rollover jumps (`>2.5%`) on `CL=F` and 80 on `NG=F`. Roll-gap, bad-OHLC, missing, and (for `ILaR`) zero-volume bars are masked out of scoring and calibration. Raw timestamps are floored in UTC before `America/New_York` conversion to prevent November DST fallback collisions.
 - Cutoff quarantine (`2026-09-01T00:00:00Z`): TimesFM 3.0 shipped on August 31, 2026. Pre-cutoff (`PRE_CUTOFF_CONTAMINATION_FLAGGED`), strict post-cutoff (`STRICT_POST_CUTOFF`), and live (`LIVE_PREREGISTERED`) bundles raise `RegimeMixingError` if combined in `evaluate()`, and `reporting.py` always renders them in separate sections and separate figure panels. Primary `ECC-Pure` starts cold on `2026-09-01 UTC`; pre-cutoff calibration warmup is isolated in a separate `ECC-Warmed (pre-cutoff warmup sensitivity)` column.
@@ -56,7 +110,7 @@ Every design invariant in the benchmark is enforced in code and tested offline:
 
 ## Reproducible quickstart
 
-Install core dependencies with `uv` (Python 3.12+):
+Install core dependencies with `uv` (`.python-version` pins Python `3.12`):
 
 ```bash
 uv sync
@@ -79,18 +133,18 @@ Fetch live market panels and verify calendar alignment against realized CME shoc
 
 ```bash
 uv run macroshock fetch --panel all
-uv run macroshock validate-cal --tier tier1_core
+uv run macroshock validate-cal --tier full_12
 ```
 
 Inspect the full benchmark matrix without running models, then execute a suite and render Markdown tables plus the four publication figures (`context_scaling.png`, `binary_vs_ramp.png`, `calibration_tradeoff.png`, `negative_control_heatmap.png`):
 
 ```bash
 uv run macroshock run-matrix --suite all --dry-run
-uv run macroshock run-matrix --suite core --forecasters timesfm3,log_har,quantile_reg,lightgbm --checkpoint-dir checkpoints --output-dir reports
+uv run macroshock run-matrix --suite all --checkpoint-dir checkpoints --output-dir reports
 uv run macroshock report --input reports/reports.json --output-dir reports
 ```
 
-`run-matrix` defaults to `--max-ffill-bars 168` to handle multi-day Yahoo CME feed gaps at `ctx=8192` and records that setting in `reports/reports.json` metadata. Available suites are `core` (`EventAnchorGrid` scaling sweep across `ctx` 512, 2048, 4096, 8192), `dense` (`DenseContiguousGrid` post-cutoff calibration comparison across `Native`, `ACI`, `VCPI`, `ECC-Pure`, plus `ECC-Warmed` when `--include-pre-cutoff` is set), `ablations` (`ilar_gk`, `log_rv_parkinson`, `full_12`, strict `ctx=15360` on `Crypto 24/7`, and `truncate_and_record` max-history probe on `CME 23/5`), or `all`.
+`run-matrix` and `seal` default to `--max-ffill-bars 168` to handle multi-day Yahoo CME feed gaps (such as the 163-bar `NG=F` outage in Oct/Nov 2025) at `ctx=8192` and record that setting in `reports/reports.json` metadata. Available suites are `core` (`EventAnchorGrid` scaling sweep across `ctx` 512, 2048, 4096, 8192), `dense` (`DenseContiguousGrid` post-cutoff calibration comparison across `Native`, `ACI`, `VCPI`, `ECC-Pure`, plus `ECC-Warmed` when `--include-pre-cutoff` is set), `ablations` (`ilar_gk`, `log_rv_parkinson`, `full_12`, strict `ctx=15360` on `Crypto 24/7`, and `truncate_and_record` max-history probe on `CME 23/5`), or `all`.
 
 Seal and score bar-open live preregistration locks (`h=2`):
 
@@ -115,6 +169,6 @@ Locked forecasts (`locks/*.json`, `locks/*.sha256`) and post-settlement scorecar
 
 ## License and weight hygiene
 
-All code, tests, calendar metadata, and documentation in this repository are licensed under [Apache-2.0](LICENSE).
+All code, tests, calendar metadata, static benchmark tables/figures, and documentation in this repository are licensed under [Apache-2.0](LICENSE).
 
 Google's TimesFM 3.0 weights (`google/timesfm-3.0-pytorch`) are governed separately by `timesfm-non-commercial-license-v1.0`. No model weights are stored, cached, or redistributed in this repository: `.gitignore` blocks `weights/`, `*.safetensors`, `*.bin`, and `*.ckpt`, and `TimesFM3Forecaster` raises `WeightHygieneError` if a configured model path resolves inside the repository root. Every `ForecastBundle` and preregistered lock records an explicit `LicenseTag` (`NON_COMMERCIAL_RESEARCH_ONLY` for TimesFM 3.0; `APACHE_2_0` for tabular baselines, TimesFM 2.5, and Chronos-2). Outputs produced with TimesFM 3.0 are static research benchmark records only and are not offered as a live end-user or commercial service.

@@ -946,7 +946,8 @@ def select_negative_control_entries(
     seen_pairs: set[tuple[str, str]] = set()
     leftovers: list[tuple[str, EvaluationReport]] = []
     for item in ranked:
-        pair = (item[1].forecaster_name, format_policy_label(item[1]))
+        base_forecaster = re.sub(r"_r\d+$", "", item[1].forecaster_name)
+        pair = (base_forecaster, format_policy_label(item[1]))
         if pair not in seen_pairs:
             seen_pairs.add(pair)
             chosen.append(item)
@@ -1029,7 +1030,11 @@ def _plot_context_scaling(
 
         if selected_series:
             all_ctxs: set[int] = set()
+            first_rep = selected_series[0][1][0][2]
+            slice_tag = f"{first_rep.panel_id}, {first_rep.target_kind}, h={first_rep.horizon_step}"
+            ax_pb.set_title(f"{regime_title}\nAll Shocks Pinball(q90) [{slice_tag}]", fontsize=10)
             for idx, (label, pts) in enumerate(selected_series):
+                disp_label = label.split(" [", 1)[0]
                 ctxs = [ctx for ctx, _k, _r in pts]
                 all_ctxs.update(ctxs)
                 metrics_list = [_pick_metric_for_scaling(r) for _c, _k, r in pts]
@@ -1063,7 +1068,7 @@ def _plot_context_scaling(
                     linestyle=linestyle,
                     linewidth=1.8,
                     color=color,
-                    label=label,
+                    label=disp_label,
                 )
                 ax_cov.errorbar(
                     ctxs,
@@ -1074,7 +1079,7 @@ def _plot_context_scaling(
                     linewidth=1.8,
                     capsize=3.0,
                     color=color,
-                    label=label,
+                    label=disp_label,
                 )
 
             sorted_ctxs = sorted(all_ctxs)
@@ -1088,7 +1093,7 @@ def _plot_context_scaling(
             ax_cov.set_xlabel("Context Length (Hourly Bars)", fontsize=9)
             ax_cov.set_ylim(0.0, 105.0)
             if ax_pb.get_legend_handles_labels()[0]:
-                ax_pb.legend(fontsize=7, loc="best")
+                ax_pb.legend(fontsize=6.8, ncol=2, loc="center right", framealpha=0.92)
         elif fallback_entries:
             capped = fallback_entries[:8]
             labels = [_short_label(k, r) for k, r in capped]
