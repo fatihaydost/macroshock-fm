@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1632,7 +1633,8 @@ def _cmd_run_matrix(
     shared_timesfm3_backend: list[_LazyTimesFM3EvaluatorBackend | None] = [None]
     reports: dict[str, EvaluationReport] = {}
 
-    for job in jobs:
+    for job_idx, job in enumerate(jobs, start=1):
+        t_job = time.perf_counter()
         forecaster = forecasters_cache.get(job.forecaster_key)
         if forecaster is None:
             forecaster = _instantiate_matrix_forecaster(
@@ -1760,6 +1762,12 @@ def _cmd_run_matrix(
                     horizon_step=h_step,
                     allow_mixed_regimes=False,
                 )
+
+        print(
+            f"[{job_idx:02d}/{len(jobs):02d}] {job.cell_label} "
+            f"({len(forecast_run.bundles)} origins, {time.perf_counter() - t_job:.1f}s)",
+            flush=True,
+        )
 
     metadata: dict[str, Any] = {
         "suite": suite,
