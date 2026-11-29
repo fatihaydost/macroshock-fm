@@ -1381,3 +1381,32 @@ def test_signed_ramp_exact_values_prefix_invariance_and_variate_cap() -> None:
     assert math.isclose(float(win_full_12.future_covariates[fomc_ch, 1]), 1.0, abs_tol=1e-7)
 
 
+def test_build_panel_crypto_handles_microsecond_wall_clock_bounds() -> None:
+    """Microsecond bounds and sub-second bar timestamps must not fail pandas unit cast."""
+    bar = (100.0, 102.0, 99.0, 101.0, 10_000.0)
+    raw_ts = [
+        "2026-11-29T01:00:00.250000Z",
+        "2026-11-29T02:00:00.500000Z",
+        "2026-11-29T03:00:00.000000Z",
+    ]
+    feed = InMemoryFeed(
+        {
+            "BTCUSDT": _make_ohlcv_frame(raw_ts, [bar, bar, bar]),
+            "ETHUSDT": _make_ohlcv_frame(raw_ts, [bar, bar, bar]),
+        }
+    )
+    panel = build_panel(
+        CRYPTO_PANEL_SPEC,
+        feed=feed,
+        start_utc=datetime(2026, 11, 29, 0, 55, 12, 123456, tzinfo=UTC),
+        end_utc=datetime(2026, 11, 29, 3, 55, 12, 654321, tzinfo=UTC),
+    )
+    expected = np.array(
+        ["2026-11-29T01:00:00", "2026-11-29T02:00:00", "2026-11-29T03:00:00"],
+        dtype="datetime64[s]",
+    )
+    assert np.array_equal(panel.timestamps_utc, expected)
+    assert np.all(panel.hygiene == 0)
+
+
+

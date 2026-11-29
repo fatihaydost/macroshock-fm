@@ -177,7 +177,7 @@ def _normalize_frame(
     normalized = frame.loc[in_range, list(OHLCV_COLUMNS)].astype("float64").copy()
     # Sort by raw UTC timestamp BEFORE calling .floor("h") so unsorted intraday timestamps
     # (e.g., [13:30Z, 13:00Z]) deterministically pick the chronologically latest row on dedup.
-    normalized.index = utc_idx[in_range].as_unit("s")
+    normalized.index = utc_idx[in_range]
     normalized = normalized.sort_index(kind="mergesort")
     normalized.index = normalized.index.floor("h").as_unit("s")
 
@@ -210,12 +210,13 @@ def _build_grid(
     end_ts: pd.Timestamp,
 ) -> pd.DatetimeIndex:
     if schedule == "CRYPTO_24x7":
-        first_hour = start_ts.ceil("h")
-        if first_hour >= end_ts:
+        first_hour = start_ts.ceil("h").as_unit("s")
+        end_ceil = end_ts.ceil("h").as_unit("s")
+        if first_hour >= end_ceil:
             return pd.DatetimeIndex([], dtype="datetime64[s, UTC]")
         return pd.date_range(
             start=first_hour,
-            end=end_ts,
+            end=end_ceil,
             freq="1h",
             inclusive="left",
             unit="s",
