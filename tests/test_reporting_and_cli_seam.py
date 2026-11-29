@@ -525,7 +525,7 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verifies run-matrix --dry-run, ImportError handling, and offline run-matrix -> report."""
-    # 1. Dry-run prints full Spec §6 matrix plan without touching disk
+    # 1. Dry-run prints full benchmark matrix plan without touching disk
     dry_out = tmp_path / "dry_reports"
     rc_dry = cli_main(
         [

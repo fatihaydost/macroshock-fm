@@ -2020,7 +2020,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_matrix = sub.add_parser(
         "run-matrix",
-        help="Execute Spec §6 benchmark matrix suites (core, dense, ablations) into reports.json.",
+        help="Execute benchmark matrix suites (core, dense, ablations) into reports.json.",
     )
     p_matrix.add_argument(
         "--suite",
@@ -2039,7 +2039,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_matrix.add_argument(
         "--contexts",
         default=None,
-        help="Optional comma-separated context-length override (default: Spec §6 contexts).",
+        help="Optional comma-separated context-length override (default: matrix preset contexts).",
     )
     p_matrix.add_argument(
         "--max-context",
