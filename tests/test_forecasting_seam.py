@@ -1818,5 +1818,35 @@ def test_chronos2_and_timesfm25_lazy_backends_runtime_contracts(
     assert tfm3_oom_bundle.values.shape == (2, 2, 3)
 
 
+def test_box_l1_quantile_solver_matches_sklearn_highs_ipm() -> None:
+    """Large-N box-constrained L1 L-BFGS-B solver must match sklearn HiGHS-IPM objective."""
+    from sklearn.linear_model import QuantileRegressor
+
+    from macroshock.forecasting.baselines import _fit_box_l1_quantile_models
+
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal((600, 6))
+    y = -8.0 + x @ np.array([0.5, -0.3, 0.2, 0.0, 0.0, 0.4]) + rng.standard_normal(600) * 0.5
+    qs = (0.1, 0.5, 0.9)
+    alpha = 0.01
+
+    fast_models = _fit_box_l1_quantile_models(x, y, qs, alpha)
+    for q, fast_m in zip(qs, fast_models, strict=True):
+        ref_m = QuantileRegressor(quantile=q, alpha=alpha, solver="highs-ipm").fit(x, y)
+        pred_fast = fast_m.predict(x)
+        pred_ref = ref_m.predict(x)
+        obj_fast = float(
+            np.mean(np.maximum(q * (y - pred_fast), (q - 1.0) * (y - pred_fast)))
+            + alpha * np.sum(np.abs(fast_m.coef_))
+        )
+        obj_ref = float(
+            np.mean(np.maximum(q * (y - pred_ref), (q - 1.0) * (y - pred_ref)))
+            + alpha * np.sum(np.abs(ref_m.coef_))
+        )
+        assert abs(obj_fast - obj_ref) < 1e-5
+        assert np.max(np.abs(pred_fast - pred_ref)) < 5e-3
+
+
+
 
 
