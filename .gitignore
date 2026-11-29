@@ -1,0 +1,25 @@
+# Model weights & license hygiene (timesfm-non-commercial-license-v1.0)
+weights/
+*.safetensors
+*.bin
+*.ckpt
+
+# Caches & resumable sweep checkpoints
+.cache/
+checkpoints/
+
+# Python virtual environments & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test, lint & build artifacts
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/

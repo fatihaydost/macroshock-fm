@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "macroshock-fm"
+version = "0.1.0"
+description = "Reproducible benchmark and cryptographic live-preregistration framework for TimesFM 3.0 macro-shock tail risk and proactive event-conditioned conformal calibration."
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "pandas>=2.2",
+    "pyarrow",
+    "scikit-learn",
+    "lightgbm",
+    "matplotlib",
+    "requests",
+]
+
+[project.optional-dependencies]
+timesfm = [
+    "timesfm[torch]>=3.0.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/macroshock"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: opt-in tests hitting live external market data APIs",
+    "gpu: opt-in tests requiring local GPU hardware and external model weights",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
