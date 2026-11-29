@@ -23,6 +23,9 @@ timesfm = [
     "timesfm[torch]>=3.0.2",
 ]
 
+[project.scripts]
+macroshock = "macroshock.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest",
