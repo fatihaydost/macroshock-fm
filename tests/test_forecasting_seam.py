@@ -1,10 +1,11 @@
-"""Seam S3 tests: causal rolling forecasting, atomic checkpointing, and expanding Log-HAR."""
+"""Seam S3 & S4 tests: causal rolling forecasting, checkpointing, Log-HAR, and TimesFM3 contract."""
 
 from __future__ import annotations
 
 import json
 import math
 import os
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import pytest
 
 from macroshock.forecasting import (
     DEFAULT_QUANTILES,
+    ContextLimitError,
     DenseContiguousGrid,
     EventAnchorGrid,
     ExperimentCellSpec,
@@ -25,10 +27,15 @@ from macroshock.forecasting import (
     LiveOrigin,
     LogHARHoDForecaster,
     NonFiniteForecastError,
+    TimesFM3BatchRequest,
+    TimesFM3Config,
+    TimesFM3Forecaster,
+    WeightHygieneError,
     run_rolling_forecasts,
 )
 from macroshock.market_panel import (
     BinarySpikeEncoder,
+    CausalWindow,
     HoDFourierEncoder,
     InMemoryFeed,
     InsufficientValidHistoryError,
@@ -36,6 +43,7 @@ from macroshock.market_panel import (
     MacroEvent,
     PanelDataset,
     PanelSpec,
+    VariateLimitError,
     build_panel,
 )
 
@@ -632,3 +640,312 @@ def test_origin_schedules_and_max_ffill_bars_passthrough() -> None:
     )
     assert len(gap_run.bundles) == 1
     assert np.all(np.isfinite(gap_run.bundles[0].values))
+
+
+def _make_synthetic_causal_window(
+    *,
+    n_assets: int,
+    n_covariates: int,
+    context_len: int,
+    horizon: int = 4,
+    origin_ts: datetime = datetime(2026, 9, 15, 18, 0, tzinfo=UTC),
+) -> CausalWindow:
+    """Build a deterministic finite CausalWindow directly for Seam S4 contract testing."""
+    symbols = tuple(f"SYM{i}=F" for i in range(n_assets))
+    covariate_names = tuple(f"cov_{j}" for j in range(n_covariates))
+    origin_np = np.datetime64(origin_ts.astimezone(UTC).replace(tzinfo=None), "s")
+    target_hours = origin_np + np.arange(horizon, dtype=np.int64) * np.timedelta64(3600, "s")
+
+    # Distinct per-asset and per-covariate patterns catch packing or slicing errors immediately.
+    asset_offsets = np.arange(n_assets, dtype=np.float64)[:, None] * 10.0
+    time_ramp = np.linspace(-6.0, -5.0, context_len, dtype=np.float64)[None, :]
+    past_targets = asset_offsets + time_ramp
+    past_hygiene = np.zeros((n_assets, context_len), dtype=np.uint16)
+
+    if n_covariates > 0:
+        cov_ids = (np.arange(n_covariates, dtype=np.float32)[:, None] + 1.0) * 0.1
+        past_covariates = np.broadcast_to(cov_ids, (n_covariates, context_len)).copy()
+        future_covariates = np.broadcast_to(cov_ids + 0.5, (n_covariates, horizon)).copy()
+    else:
+        past_covariates = np.empty((0, context_len), dtype=np.float32)
+        future_covariates = np.empty((0, horizon), dtype=np.float32)
+
+    return CausalWindow(
+        panel_id="synthetic_s4",
+        origin_ts=origin_ts,
+        target_hours=target_hours,
+        target_kind="log_rv_gk",
+        symbols=symbols,
+        past_targets=past_targets,
+        past_hygiene=past_hygiene,
+        past_covariates=past_covariates,
+        future_covariates=future_covariates,
+        covariate_names=covariate_names,
+        requested_context_len=context_len,
+        actual_context_len=context_len,
+        underfilled=False,
+        leakage_regime="STRICT_POST_CUTOFF",
+    )
+
+
+def test_timesfm3_contract_packing_masks_adaptive_batch_and_limits() -> None:
+    """Seam S4: TimesFM3Forecaster masks, univariate slicing, limits, adaptive batch, license."""
+    spy_requests: list[TimesFM3BatchRequest] = []
+
+    def _spy_backend(req: TimesFM3BatchRequest) -> np.ndarray:
+        spy_requests.append(req)
+        last_val = req.targets[:, -1].astype(np.float64)
+        deciles = np.asarray(DEFAULT_QUANTILES, dtype=np.float64)
+        h_steps = np.arange(req.horizon, dtype=np.float64) * 0.1
+        return (
+            last_val[:, None, None]
+            + h_steps[None, :, None]
+            + (deciles[None, None, :] - 0.5)
+        )
+
+    # 1. Multivariate mode: (A=8, C=7, L=2048, H=4) -> target_mask=[1]*8+[0]*7, batch=2
+    cfg_mv = TimesFM3Config()
+    fc_mv = TimesFM3Forecaster(cfg_mv, model_backend=_spy_backend)
+    assert isinstance(fc_mv, Forecaster)
+    assert fc_mv.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+    assert not hasattr(TimesFM3Forecaster, "fit")
+    assert not hasattr(fc_mv, "fit")
+
+    # Empty batch returns [] without touching backend or importing torch/timesfm3
+    assert fc_mv.forecast_batch([]) == []
+    assert len(spy_requests) == 0
+
+    # Zero-covariate multivariate window sets past_future_covariates=None and target_mask=[1]*A
+    win_nocov = _make_synthetic_causal_window(n_assets=3, n_covariates=0, context_len=64, horizon=4)
+    nocov_bundles = fc_mv.forecast_batch([win_nocov])
+    assert len(nocov_bundles) == 1
+    assert spy_requests[-1].past_future_covariates is None
+    assert list(spy_requests[-1].target_mask) == [1, 1, 1]
+    assert list(spy_requests[-1].past_future_mask) == [0, 0, 0]
+    spy_requests.clear()
+
+    win_mv = _make_synthetic_causal_window(n_assets=8, n_covariates=7, context_len=2048, horizon=4)
+    bundles_mv = fc_mv.forecast_batch([win_mv])
+    assert len(bundles_mv) == 1
+    assert len(spy_requests) == 1
+
+    req_mv = spy_requests[0]
+    assert req_mv.multivariate is True
+    assert req_mv.asset_index is None
+    assert req_mv.horizon == 4
+    assert req_mv.targets.shape == (8, 2048)
+    assert req_mv.targets.dtype == np.float32
+    assert np.allclose(req_mv.targets, win_mv.past_targets.astype(np.float32))
+    assert req_mv.past_future_covariates is not None
+    assert req_mv.past_future_covariates.shape == (7, 2048 + 4)
+    assert req_mv.past_future_covariates.dtype == np.float32
+    assert np.array_equal(req_mv.past_future_covariates[:, :2048], win_mv.past_covariates)
+    assert np.array_equal(req_mv.past_future_covariates[:, 2048:], win_mv.future_covariates)
+    assert list(req_mv.target_mask) == [1] * 8 + [0] * 7
+    assert list(req_mv.past_future_mask) == [0] * 8 + [1] * 7
+    assert req_mv.per_core_batch_size == 2
+    assert req_mv.use_symmetric_averaging is True
+    assert req_mv.sort_quantiles is True
+    assert req_mv.padding_mode == "none"
+    assert req_mv.use_znorm is False
+
+    bundle_mv = bundles_mv[0]
+    assert bundle_mv.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+    assert bundle_mv.leakage_regime == "STRICT_POST_CUTOFF"
+    assert bundle_mv.values.shape == (8, 4, 9)
+    assert bundle_mv.quantiles == DEFAULT_QUANTILES
+    assert np.all(np.isfinite(bundle_mv.values))
+    assert np.all(bundle_mv.values[..., 1:] >= bundle_mv.values[..., :-1])
+
+    # 2. Quantile subsetting (0.1, 0.5, 0.9) and unsupported quantile rejection
+    subset_bundles = fc_mv.forecast_batch([win_mv], quantiles=(0.1, 0.5, 0.9))
+    assert subset_bundles[0].quantiles == (0.1, 0.5, 0.9)
+    assert subset_bundles[0].values.shape == (8, 4, 3)
+    assert np.array_equal(subset_bundles[0].values, bundle_mv.values[:, :, [0, 4, 8]])
+
+    with pytest.raises(ValueError, match="decile"):
+        fc_mv.forecast_batch([win_mv], quantiles=(0.05, 0.5, 0.95))
+
+    # 3. Univariate mode: slices each asset independently with zero covariates, target_mask=[1]
+    spy_requests.clear()
+    cfg_uni = TimesFM3Config(multivariate=False)
+    fc_uni = TimesFM3Forecaster(cfg_uni, model_backend=_spy_backend)
+    assert fc_uni.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+    assert fc_uni.name != fc_mv.name
+
+    win_uni = _make_synthetic_causal_window(n_assets=4, n_covariates=7, context_len=512, horizon=4)
+    bundles_uni = fc_uni.forecast_batch([win_uni])
+    assert len(bundles_uni) == 1
+    assert len(spy_requests) == 4
+    for asset_idx, req in enumerate(spy_requests):
+        assert req.multivariate is False
+        assert req.asset_index == asset_idx
+        assert req.targets.shape == (1, 512)
+        assert np.allclose(req.targets[0], win_uni.past_targets[asset_idx].astype(np.float32))
+        assert req.past_future_covariates is None
+        assert list(req.target_mask) == [1]
+        assert list(req.past_future_mask) == [0]
+        assert req.per_core_batch_size == 2
+
+    assert bundles_uni[0].values.shape == (4, 4, 9)
+    # Asset index order must be preserved in reassembled output.
+    for asset_idx in range(4):
+        expected_q50_h1 = float(win_uni.past_targets[asset_idx, -1].astype(np.float32))
+        assert math.isclose(bundles_uni[0].values[asset_idx, 0, 4], expected_q50_h1, abs_tol=1e-5)
+
+    # 4. Adaptive per_core_batch_size boundaries
+    #    (ctx=8192, variates=16) -> 2; (ctx=8192, variates=18) -> 1; (ctx=15360, variates=10) -> 1
+    spy_requests.clear()
+    for ctx_len, n_a, n_c, expected_bs in (
+        (2048, 8, 7, 2),
+        (8192, 8, 8, 2),
+        (8192, 8, 10, 1),
+        (15360, 2, 8, 1),
+        (512, 8, 24, 1),  # exactly 32 variates allowed, batch=1
+    ):
+        w = _make_synthetic_causal_window(
+            n_assets=n_a, n_covariates=n_c, context_len=ctx_len, horizon=4
+        )
+        fc_mv.forecast_batch([w])
+        assert spy_requests[-1].per_core_batch_size == expected_bs
+
+    # 5. Hard limits: A + C > 32 -> VariateLimitError; L_actual > 15360 -> ContextLimitError
+    win_too_many_variates = _make_synthetic_causal_window(
+        n_assets=9, n_covariates=24, context_len=512, horizon=4
+    )
+    with pytest.raises(VariateLimitError):
+        fc_mv.forecast_batch([win_too_many_variates])
+
+    win_too_long_ctx = _make_synthetic_causal_window(
+        n_assets=2, n_covariates=2, context_len=15361, horizon=4
+    )
+    with pytest.raises(ContextLimitError):
+        fc_mv.forecast_batch([win_too_long_ctx])
+
+    # 6. Non-finite backend predictions raise NonFiniteForecastError; crossed deciles sorted
+    def _nan_backend(req: TimesFM3BatchRequest) -> np.ndarray:
+        out = np.zeros((req.targets.shape[0], req.horizon, 9), dtype=np.float64)
+        out[0, 0, 4] = float("nan")
+        return out
+
+    fc_nan = TimesFM3Forecaster(cfg_mv, model_backend=_nan_backend)
+    with pytest.raises(NonFiniteForecastError):
+        fc_nan.forecast_batch([win_mv])
+
+    def _crossed_backend(req: TimesFM3BatchRequest) -> np.ndarray:
+        out = np.broadcast_to(
+            np.arange(1, 10, dtype=np.float64)[None, None, :],
+            (req.targets.shape[0], req.horizon, 9),
+        ).copy()
+        out[0, 0, 0], out[0, 0, 1] = 2.5, 1.5
+        return out
+
+    fc_crossed = TimesFM3Forecaster(cfg_mv, model_backend=_crossed_backend)
+    repaired_bundle = fc_crossed.forecast_batch([win_mv], quantiles=(0.1, 0.5, 0.9))[0]
+    assert repaired_bundle.crossing_fixed_count == 1
+    assert repaired_bundle.values[0, 0, 0] == 1.5
+    assert np.all(repaired_bundle.values[..., 1:] >= repaired_bundle.values[..., :-1])
+
+    # Univariate mode at ctx=15360 switches adaptive per_core_batch_size to 1
+    spy_requests.clear()
+    win_uni_15k = _make_synthetic_causal_window(
+        n_assets=2, n_covariates=0, context_len=15360, horizon=4
+    )
+    fc_uni.forecast_batch([win_uni_15k])
+    assert len(spy_requests) == 2
+    assert all(r.per_core_batch_size == 1 for r in spy_requests)
+
+    # 7. Preflight Ruling 3: lazy import keeps torch and timesfm3 out of offline CI
+    assert "torch" not in sys.modules
+    assert "timesfm3" not in sys.modules
+
+    # 8. End-to-end Seam S3 + S4 check: run_rolling_forecasts with h=2 horizon & Future-Mutation
+    start_utc = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    panel, calendar, timestamps = _build_synthetic_ar1_shock_panel(
+        start_utc=start_utc, n_bars=40, fomc_indices=(25,)
+    )
+    spec_h2 = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=16,
+        horizon=2,
+        encoder=BinarySpikeEncoder(),
+    )
+    sched = DenseContiguousGrid(start_utc=timestamps[25], end_utc=timestamps[26])
+    clean_run = run_rolling_forecasts(
+        panel, calendar=calendar, forecaster=fc_mv, spec=spec_h2, schedule=sched
+    )
+    mutated_panel = _mutate_future_targets(panel, origin_ts=timestamps[25], factor=1000.0)
+    mut_run = run_rolling_forecasts(
+        mutated_panel, calendar=calendar, forecaster=fc_mv, spec=spec_h2, schedule=sched
+    )
+    assert clean_run.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+    assert clean_run.bundles[0].values.shape == (2, 2, 9)
+    assert clean_run.bundles[0].values.tobytes() == mut_run.bundles[0].values.tobytes()
+
+
+def test_timesfm3_rejects_repo_local_weight_path(tmp_path: Path) -> None:
+    """Seam S4 (ADR-0005): reject any model_id resolving inside repo_root; allow HF & external."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    external_cache = tmp_path / "external_hf_cache"
+    external_cache.mkdir()
+    sibling_prefix_dir = tmp_path / "repo_external_cache"
+    sibling_prefix_dir.mkdir()
+
+    # Create a real weight file inside repo_root and a symlink outside pointing into repo_root
+    local_weights_dir = repo_root / "weights"
+    local_weights_dir.mkdir()
+    local_safetensors = local_weights_dir / "model.safetensors"
+    local_safetensors.write_bytes(b"stub")
+
+    outside_symlink_into_repo = external_cache / "link_to_repo_weights"
+    outside_symlink_into_repo.symlink_to(local_weights_dir)
+
+    # Create a directory inside repo_root masquerading as a Hugging Face repo ID
+    fake_local_hf_dir = repo_root / "google" / "timesfm-3.0-pytorch"
+    fake_local_hf_dir.mkdir(parents=True)
+
+    forbidden_model_ids = [
+        str(repo_root),
+        str(local_weights_dir),
+        str(local_safetensors),
+        str(repo_root / "nested" / "nonexistent.bin"),
+        str(repo_root / "checkpoints" / "model.ckpt"),
+        "./weights/model.safetensors",
+        "weights/model.safetensors",
+        "weights/timesfm3",
+        "model.safetensors",
+        "model.bin",
+        "model.ckpt",
+        f"../{repo_root.name}/weights/model.safetensors",
+        str(outside_symlink_into_repo),
+        f"file://{local_safetensors}",
+        "google/timesfm-3.0-pytorch",  # exists as a real dir inside fake_local_hf_dir!
+    ]
+
+    for bad_id in forbidden_model_ids:
+        cfg = TimesFM3Config(model_id=bad_id, repo_root=repo_root)
+        with pytest.raises(WeightHygieneError):
+            TimesFM3Forecaster(cfg)
+
+    # Removing the local masquerading directory allows the canonical Hugging Face repo ID again
+    fake_local_hf_dir.rmdir()
+    (repo_root / "google").rmdir()
+
+    allowed_model_ids = [
+        "google/timesfm-3.0-pytorch",
+        str(external_cache),
+        str(external_cache / "timesfm3" / "model.safetensors"),
+        str(sibling_prefix_dir / "model.safetensors"),
+    ]
+    for ok_id in allowed_model_ids:
+        fc = TimesFM3Forecaster(TimesFM3Config(model_id=ok_id, repo_root=repo_root))
+        assert fc.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+
+    # Default repo_root=None auto-detects enclosing git repository / worktree root
+    with pytest.raises(WeightHygieneError):
+        TimesFM3Forecaster(TimesFM3Config(model_id="./weights/model.safetensors"))
+    default_fc = TimesFM3Forecaster(TimesFM3Config(model_id="google/timesfm-3.0-pytorch"))
+    assert default_fc.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+
