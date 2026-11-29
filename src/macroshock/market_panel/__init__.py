@@ -11,6 +11,14 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from macroshock.market_panel._calendar import (
+    CalendarAlignmentReport,
+    EventFamily,
+    MacroCalendar,
+    MacroEvent,
+    load_calendar,
+    validate_calendar_alignment,
+)
 from macroshock.market_panel._hygiene import (
     HygieneFlag,
     classify_ohlc_bars,
@@ -19,9 +27,11 @@ from macroshock.market_panel._hygiene import (
 from macroshock.market_panel._targets import TargetKind, compute_targets
 from macroshock.market_panel.feeds import (
     OHLCV_COLUMNS,
+    BinanceFuturesFeed,
     InMemoryFeed,
     OHLCVFeed,
     RawOHLCVFrame,
+    YahooCMEFeed,
     empty_ohlcv_frame,
     ensure_utc_datetime,
 )
@@ -129,9 +139,11 @@ def _normalize_frame(
         return empty_ohlcv_frame()
 
     normalized = frame.loc[in_range, list(OHLCV_COLUMNS)].astype("float64").copy()
-    floored = utc_idx[in_range].floor("h").as_unit("s")
-    normalized.index = floored
+    # Sort by raw UTC timestamp BEFORE calling .floor("h") so unsorted intraday timestamps
+    # (e.g., [13:30Z, 13:00Z]) deterministically pick the chronologically latest row on dedup.
+    normalized.index = utc_idx[in_range].as_unit("s")
     normalized = normalized.sort_index(kind="mergesort")
+    normalized.index = normalized.index.floor("h").as_unit("s")
 
     if normalized.index.has_duplicates:
         o = normalized["open"].to_numpy(dtype=np.float64)
@@ -290,8 +302,13 @@ def build_panel(
 __all__ = [
     "CME_PANEL_SPEC",
     "CRYPTO_PANEL_SPEC",
+    "BinanceFuturesFeed",
+    "CalendarAlignmentReport",
+    "EventFamily",
     "HygieneFlag",
     "InMemoryFeed",
+    "MacroCalendar",
+    "MacroEvent",
     "MixedScheduleError",
     "OHLCVFeed",
     "PanelDataset",
@@ -299,5 +316,8 @@ __all__ = [
     "RawOHLCVFrame",
     "ScheduleKind",
     "TargetKind",
+    "YahooCMEFeed",
     "build_panel",
+    "load_calendar",
+    "validate_calendar_alignment",
 ]

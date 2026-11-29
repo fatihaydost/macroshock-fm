@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+import math
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -11,12 +15,24 @@ import pytest
 from macroshock.market_panel import (
     CME_PANEL_SPEC,
     CRYPTO_PANEL_SPEC,
+    BinanceFuturesFeed,
+    CalendarAlignmentReport,
     HygieneFlag,
     InMemoryFeed,
+    MacroCalendar,
+    MacroEvent,
     MixedScheduleError,
+    OHLCVFeed,
     PanelSpec,
+    YahooCMEFeed,
     build_panel,
+    load_calendar,
+    validate_calendar_alignment,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+CALENDAR_PATH = REPO_ROOT / "data" / "macro_calendar_2024_2026.json"
 
 
 def _make_ohlcv_frame(
@@ -287,5 +303,275 @@ def test_build_panel_rejects_mixed_cme_and_crypto_schedule() -> None:
     assert np.all(np.isnan(crypto_panel.targets["log_rv_gk"][0, 1:3]))
     assert np.isfinite(crypto_panel.targets["log_rv_gk"][0, 0])
     assert np.isfinite(crypto_panel.targets["log_rv_gk"][0, 3])
+
+
+def test_yahoo_cme_feed_floors_utc_dedups_half_hour_and_handles_nov1_dst() -> None:
+    """Pin Review Focus #1 & Carryover Minor #2: UTC-first floor, :30 dedup, Nov 1 DST fallback."""
+    sample_payload = json.loads(
+        (FIXTURES_DIR / "yahoo_cme_sample.json").read_text(encoding="utf-8")
+    )
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_http_get(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        calls.append((url, dict(params)))
+        return sample_payload
+
+    feed = YahooCMEFeed(http_get=fake_http_get)
+    assert isinstance(feed, OHLCVFeed)
+
+    start_utc = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    end_utc = datetime(2026, 11, 1, 18, 0, tzinfo=UTC)
+    frames = feed.fetch_ohlcv(("ZN=F",), start_utc, end_utc)
+
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/ZN=F")
+    assert calls[0][1]["interval"] == "1h"
+
+    frame = frames["ZN=F"]
+    assert isinstance(frame.index, pd.DatetimeIndex)
+    assert frame.index.tz == UTC
+    assert frame.index.dtype == pd.DatetimeTZDtype("s", UTC)
+    assert frame.index.is_monotonic_increasing
+    assert not frame.index.has_duplicates
+
+    expected_idx = pd.DatetimeIndex(
+        [
+            "2026-11-01T04:00:00Z",
+            "2026-11-01T05:00:00Z",
+            "2026-11-01T06:00:00Z",
+            "2026-11-01T07:00:00Z",
+            "2026-11-01T13:00:00Z",
+            "2026-11-01T14:00:00Z",
+            "2026-11-01T15:00:00Z",
+        ]
+    ).as_unit("s")
+    assert frame.index.equals(expected_idx)
+
+    # Nov 1 DST fallback: 05:00Z (01:00 EDT) and 06:00Z (01:00 EST) stay distinct with exact OHLC
+    row_05 = frame.loc[pd.Timestamp("2026-11-01T05:00:00Z")]
+    row_06 = frame.loc[pd.Timestamp("2026-11-01T06:00:00Z")]
+    assert tuple(row_05[["open", "high", "low", "close", "volume"]]) == (
+        108.25,
+        109.0,
+        108.0,
+        108.75,
+        1400.0,
+    )
+    assert tuple(row_06[["open", "high", "low", "close", "volume"]]) == (
+        108.75,
+        109.25,
+        108.5,
+        109.0,
+        1100.0,
+    )
+
+    # Unsorted [13:30Z, 13:00Z] intraday split sorts raw UTC first, merges OHLC & combines volume
+    row_13 = frame.loc[pd.Timestamp("2026-11-01T13:00:00Z")]
+    assert tuple(row_13[["open", "high", "low", "close", "volume"]]) == (
+        109.0,
+        112.0,
+        108.5,
+        111.5,
+        1600.0,
+    )
+
+    # Null 14:00Z + valid 14:30Z keeps the valid bar verbatim
+    row_14 = frame.loc[pd.Timestamp("2026-11-01T14:00:00Z")]
+    assert tuple(row_14[["open", "high", "low", "close", "volume"]]) == (
+        111.5,
+        113.0,
+        111.0,
+        112.5,
+        750.0,
+    )
+
+    # Exact duplicate raw timestamp 15:00Z keeps valid row without double-counting volume
+    row_15 = frame.loc[pd.Timestamp("2026-11-01T15:00:00Z")]
+    assert tuple(row_15[["open", "high", "low", "close", "volume"]]) == (
+        112.5,
+        114.0,
+        112.0,
+        113.5,
+        900.0,
+    )
+
+    # End-to-end build_panel with YahooCMEFeed produces datetime64[s] UTC timestamps & clean OHLC
+    spec = PanelSpec(
+        panel_id="cme_zn_dst",
+        schedule="CME_23x5",
+        symbols=("ZN=F",),
+        negative_controls={},
+    )
+    panel = build_panel(spec, feed=feed, start_utc=start_utc, end_utc=end_utc)
+    assert panel.timestamps_utc.dtype == np.dtype("datetime64[s]")
+    assert len(panel.timestamps_utc) == 7
+    assert np.all((panel.hygiene & np.uint16(HygieneFlag.BAD_OHLC)) == 0)
+
+    # Carryover Minor #2: unsorted [13:30Z, 13:00Z] in build_panel/_normalize_frame selects 13:30Z
+    unsorted_frame = _make_ohlcv_frame(
+        timestamps=["2026-11-01T13:30:00Z", "2026-11-01T13:00:00Z"],
+        rows=[
+            (110.5, 112.0, 110.0, 111.5, 600.0),
+            (109.0, 111.0, 108.5, 110.0, 1000.0),
+        ],
+    )
+    panel_unsorted = build_panel(
+        spec,
+        feed=InMemoryFeed({"ZN=F": unsorted_frame}),
+        start_utc=datetime(2026, 11, 1, 13, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 11, 1, 14, 0, tzinfo=UTC),
+    )
+    assert len(panel_unsorted.timestamps_utc) == 1
+    assert np.isclose(panel_unsorted.close[0, 0], 111.5, atol=1e-12)
+
+
+def test_binance_futures_feed_paginates_and_drops_unclosed_candle() -> None:
+    """Pin Review Focus #2: forward startTime pagination >1,500 bars and unclosed candle drop."""
+    page1 = json.loads((FIXTURES_DIR / "binance_klines_page1.json").read_text(encoding="utf-8"))
+    page2 = json.loads((FIXTURES_DIR / "binance_klines_page2.json").read_text(encoding="utf-8"))
+    assert len(page1) == 1500
+    assert len(page2) == 3
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_http_get(url: str, params: dict[str, Any]) -> list[list[Any]]:
+        calls.append((url, dict(params)))
+        if len(calls) == 1:
+            return page1
+        if len(calls) == 2:
+            return page2
+        return []
+
+    # Freeze clock 30 minutes into bar 1502 (open=14:00Z, close=14:59:59.999Z -> unclosed!)
+    frozen_now = datetime(2026, 11, 2, 14, 30, tzinfo=UTC)
+    feed = BinanceFuturesFeed(http_get=fake_http_get, clock=lambda: frozen_now)
+    assert isinstance(feed, OHLCVFeed)
+
+    start_utc = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    end_utc = datetime(2026, 11, 2, 15, 0, tzinfo=UTC)
+    frames = feed.fetch_ohlcv(("BTCUSDT",), start_utc, end_utc)
+
+    assert len(calls) == 2
+    assert calls[0][1]["symbol"] == "BTCUSDT"
+    assert calls[0][1]["interval"] == "1h"
+    assert calls[0][1]["startTime"] == int(start_utc.timestamp() * 1000)
+    assert calls[1][1]["startTime"] == int(page1[-1][0]) + 3_600_000
+
+    frame = frames["BTCUSDT"]
+    assert isinstance(frame.index, pd.DatetimeIndex)
+    assert frame.index.tz == UTC
+    assert frame.index.dtype == pd.DatetimeTZDtype("s", UTC)
+    assert frame.index.is_monotonic_increasing
+    assert not frame.index.has_duplicates
+    assert len(frame) == 1502
+    assert frame.index[0] == pd.Timestamp("2026-09-01T00:00:00Z")
+    assert frame.index[-1] == pd.Timestamp("2026-11-02T13:00:00Z")
+    assert pd.Timestamp("2026-11-02T14:00:00Z") not in frame.index
+    assert np.isclose(frame.iloc[0]["open"], 60000.0, atol=1e-9)
+    assert np.isclose(frame.iloc[-1]["volume"], 2501.0, atol=1e-9)
+
+
+def test_load_calendar_dst_and_alignment_validator() -> None:
+    """Verify official tier1_core calendar DST/BLS shifts and calendar alignment validator."""
+    cal = load_calendar(CALENDAR_PATH, tier="tier1_core")
+    assert isinstance(cal, MacroCalendar)
+    assert cal.schema_version == "1.0.0"
+
+    by_id = {ev.event_id: ev for ev in cal.events}
+    families_present = {ev.event_family for ev in cal.events}
+    assert families_present == {"FOMC", "CPI", "NFP", "EIA_OIL", "EIA_GAS"}
+    assert all(ev.event_family != "BOJ" for ev in cal.events)
+
+    # Pin exact EDT -> EST transitions and live December 2026 targets
+    assert by_id["2026-10-28_FOMC"].shock_hour == datetime(2026, 10, 28, 18, 0, tzinfo=UTC)
+    assert by_id["2026-12-09_FOMC"].shock_hour == datetime(2026, 12, 9, 19, 0, tzinfo=UTC)
+    assert by_id["2026-12-04_NFP"].scheduled_utc == datetime(2026, 12, 4, 13, 30, tzinfo=UTC)
+    assert by_id["2026-12-04_NFP"].shock_hour == datetime(2026, 12, 4, 13, 0, tzinfo=UTC)
+    assert by_id["2026-12-10_CPI"].scheduled_utc == datetime(2026, 12, 10, 13, 30, tzinfo=UTC)
+    assert by_id["2026-12-10_CPI"].shock_hour == datetime(2026, 12, 10, 13, 0, tzinfo=UTC)
+
+    # Pin verified H1 2026 BLS holiday/lapse shifts (zero heuristic first-Friday mistakes)
+    for expected_id in (
+        "2026-01-09_NFP",
+        "2026-02-11_NFP",
+        "2026-02-13_CPI",
+        "2026-05-08_NFP",
+        "2026-07-02_NFP",
+    ):
+        assert expected_id in by_id
+    for wrong_heuristic_id in ("2026-01-02_NFP", "2026-02-06_NFP", "2026-07-03_NFP"):
+        assert wrong_heuristic_id not in by_id
+
+    # Verify filter_families and known_as_of (-30d for FOMC/CPI/NFP, -7d for EIA)
+    dec_fomc = by_id["2026-12-09_FOMC"]
+    assert dec_fomc.known_before_utc == dec_fomc.scheduled_utc - timedelta(days=30)
+    fomc_only = cal.filter_families(("FOMC",))
+    assert all(ev.event_family == "FOMC" for ev in fomc_only.events)
+    just_before_known = dec_fomc.known_before_utc - timedelta(seconds=1)
+    known_before = {ev.event_id for ev in fomc_only.known_as_of(just_before_known)}
+    known_at = {ev.event_id for ev in fomc_only.known_as_of(dec_fomc.known_before_utc)}
+    assert "2026-12-09_FOMC" not in known_before
+    assert "2026-12-09_FOMC" in known_at
+
+    # Build a synthetic ZN=F panel with exact 3.0x linear RV uplift on Oct 28 FOMC & Dec 4 NFP.
+    # Calm bar (O=C=100, H=100*e^a, L=100*e^-a) has RV_GK = 0.5*(2a)^2 = 2a^2;
+    # Shock bar with half-log-range a*sqrt(3) has exact RV_GK = 3.0 * (2a^2).
+    a_calm = 0.005
+    a_shock = a_calm * math.sqrt(3.0)
+    calm_bar = (100.0, 100.0 * math.exp(a_calm), 100.0 * math.exp(-a_calm), 100.0, 10_000.0)
+    shock_bar = (100.0, 100.0 * math.exp(a_shock), 100.0 * math.exp(-a_shock), 100.0, 25_000.0)
+
+    ts_list = [
+        "2026-10-28T17:00:00Z",
+        "2026-10-28T18:00:00Z",  # FOMC shock_hour (3.0x)
+        "2026-10-29T17:00:00Z",
+        "2026-10-29T18:00:00Z",  # Calm hour (1.0x)
+        "2026-12-04T12:00:00Z",
+        "2026-12-04T13:00:00Z",  # NFP shock_hour (3.0x)
+    ]
+    rows = [calm_bar, shock_bar, calm_bar, calm_bar, calm_bar, shock_bar]
+    spec = PanelSpec(
+        panel_id="synthetic_zn_alignment",
+        schedule="CME_23x5",
+        symbols=("ZN=F",),
+        negative_controls={},
+    )
+    panel = build_panel(
+        spec,
+        feed=InMemoryFeed({"ZN=F": _make_ohlcv_frame(ts_list, rows)}),
+        start_utc=datetime(2026, 10, 28, 0, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 5, 0, 0, tzinfo=UTC),
+    )
+
+    good_cal = MacroCalendar(
+        events=(by_id["2026-10-28_FOMC"], by_id["2026-12-04_NFP"]),
+        schema_version="1.0.0",
+    )
+    good_report = validate_calendar_alignment(panel, good_cal, min_uplift_ratio=1.5)
+    assert isinstance(good_report, CalendarAlignmentReport)
+    assert good_report.passed is True
+    assert good_report.checked_events == 2
+    assert good_report.flagged_event_ids == ()
+    assert np.isclose(good_report.median_uplift_by_family["FOMC"], 3.0, atol=1e-6)
+    assert np.isclose(good_report.median_uplift_by_family["NFP"], 3.0, atol=1e-6)
+
+    # Deliberately shift FOMC to the wrong calm date (2026-10-29 18:00Z) -> must fail & flag it
+    wrong_event = MacroEvent(
+        event_id="2026-10-29_FOMC_WRONG",
+        event_family="FOMC",
+        scheduled_utc=datetime(2026, 10, 29, 18, 0, tzinfo=UTC),
+        shock_hour=datetime(2026, 10, 29, 18, 0, tzinfo=UTC),
+        known_before_utc=datetime(2026, 9, 29, 18, 0, tzinfo=UTC),
+        source_ref="deliberately shifted synthetic test event",
+    )
+    bad_cal = MacroCalendar(
+        events=(wrong_event, by_id["2026-12-04_NFP"]),
+        schema_version="1.0.0",
+    )
+    bad_report = validate_calendar_alignment(panel, bad_cal, min_uplift_ratio=1.5)
+    assert bad_report.passed is False
+    assert "2026-10-29_FOMC_WRONG" in bad_report.flagged_event_ids
+    assert "2026-12-04_NFP" not in bad_report.flagged_event_ids
+
 
 
