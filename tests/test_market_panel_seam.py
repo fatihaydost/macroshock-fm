@@ -1,4 +1,4 @@
-"""Seam S1 tests for macroshock.market_panel (hygiene, schedules, RV/ILaR targets)."""
+"""Seam S1 & S2 tests for macroshock.market_panel (hygiene, feeds, calendar, encoders, windows)."""
 
 from __future__ import annotations
 
@@ -15,17 +15,27 @@ import pytest
 from macroshock.market_panel import (
     CME_PANEL_SPEC,
     CRYPTO_PANEL_SPEC,
+    TIMESFM3_CUTOFF_UTC,
     BinanceFuturesFeed,
+    BinarySpikeEncoder,
     CalendarAlignmentReport,
+    CausalWindow,
+    CovariateEncoder,
+    EncodedCovariates,
+    HoDFourierEncoder,
     HygieneFlag,
     InMemoryFeed,
+    InsufficientValidHistoryError,
     MacroCalendar,
     MacroEvent,
     MixedScheduleError,
     OHLCVFeed,
     PanelSpec,
+    UnderfilledContextError,
+    VariateLimitError,
     YahooCMEFeed,
     build_panel,
+    extract_window,
     load_calendar,
     validate_calendar_alignment,
 )
@@ -683,5 +693,481 @@ def test_validate_calendar_alignment_flags_dst_aftershock_and_allows_elevated_tu
     assert low_median_report.flagged_event_ids == ("2026-10-20_NFP_SOLO",)
 
 
+def test_extract_window_enforces_settled_bar_boundary_and_cutoff_regime() -> None:
+    """Seam S2: enforce bar_open + 1h <= origin_ts, target_hours, zero-copy view, and regime."""
+    assert TIMESFM3_CUTOFF_UTC == datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
 
+    start_utc = datetime(2026, 8, 31, 18, 0, tzinfo=UTC)
+    n_bars = 12  # 2026-08-31T18:00Z .. 2026-09-01T05:00Z
+    timestamps = [
+        (start_utc + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M:%SZ") for i in range(n_bars)
+    ]
+    # Give each bar a distinct half-range so every bar's log_rv_gk is uniquely identifiable
+    rows = [
+        (100.0, 100.0 + 0.5 * (i + 1), 100.0 - 0.5 * (i + 1), 100.0, 10_000.0)
+        for i in range(n_bars)
+    ]
+    spec = PanelSpec(
+        panel_id="cme_cutoff_probe",
+        schedule="CME_23x5",
+        symbols=("ES=F",),
+        negative_controls={},
+    )
+    panel = build_panel(
+        spec,
+        feed=InMemoryFeed({"ES=F": _make_ohlcv_frame(timestamps, rows)}),
+        start_utc=start_utc,
+        end_utc=start_utc + timedelta(hours=n_bars),
+    )
+
+    empty_cal = MacroCalendar(events=(), schema_version="1.0.0")
+    encoder = HoDFourierEncoder()
+    assert isinstance(encoder, CovariateEncoder)
+    assert encoder.name == "hod_fourier"
+
+    # 1. Pre-cutoff origin: 2026-08-31T23:00:00Z -> settled bars are 18Z..22Z (indices 0..4).
+    #    Bar 5 (23:00Z = origin_ts) MUST NOT appear in past_targets.
+    pre_origin = datetime(2026, 8, 31, 23, 0, tzinfo=UTC)
+    pre_win = extract_window(
+        panel,
+        origin_ts=pre_origin,
+        target="log_rv_gk",
+        context_len=4,
+        horizon=2,
+        calendar=empty_cal,
+        encoder=encoder,
+    )
+    assert isinstance(pre_win, CausalWindow)
+    assert pre_win.panel_id == "cme_cutoff_probe"
+    assert pre_win.origin_ts == pre_origin
+    assert pre_win.target_kind == "log_rv_gk"
+    assert pre_win.symbols == ("ES=F",)
+    assert pre_win.requested_context_len == 4
+    assert pre_win.actual_context_len == 4
+    assert pre_win.underfilled is False
+    assert pre_win.leakage_regime == "PRE_CUTOFF_CONTAMINATION_FLAGGED"
+
+    assert np.array_equal(
+        pre_win.target_hours,
+        np.array(["2026-08-31T23:00:00", "2026-09-01T00:00:00"], dtype="datetime64[s]"),
+    )
+    assert pre_win.past_targets.shape == (1, 4)
+    assert pre_win.past_targets.dtype == np.float64
+    assert pre_win.past_hygiene.shape == (1, 4)
+    assert pre_win.past_hygiene.dtype == np.uint16
+    # Bars 1..4 (19Z..22Z) included; bar 5 (23Z = origin_ts) strictly excluded
+    assert np.array_equal(pre_win.past_targets, panel.targets["log_rv_gk"][:, 1:5])
+    assert not np.isclose(pre_win.past_targets[0, -1], panel.targets["log_rv_gk"][0, 5])
+    # Unmasked window uses zero-copy slices directly into panel buffers
+    assert np.shares_memory(pre_win.past_targets, panel.targets["log_rv_gk"])
+    assert np.shares_memory(pre_win.past_hygiene, panel.hygiene)
+
+    # Covariates shape (C, L_actual) and (C, H), dtype float32, independent HoD Fourier literals
+    assert pre_win.covariate_names == ("hod_sin", "hod_cos")
+    assert pre_win.past_covariates.shape == (2, 4)
+    assert pre_win.past_covariates.dtype == np.float32
+    assert pre_win.future_covariates.shape == (2, 2)
+    assert pre_win.future_covariates.dtype == np.float32
+    # future_covariates[:, 0] = 23:00Z -> (sin(23pi/12), cos(23pi/12)) = (-0.25881904, 0.9659258)
+    assert np.allclose(pre_win.future_covariates[:, 0], [-0.25881904, 0.9659258], atol=1e-6)
+    # future_covariates[:, 1] = 00:00Z -> (sin(0), cos(0)) = (0.0, 1.0)
+    assert np.allclose(pre_win.future_covariates[:, 1], [0.0, 1.0], atol=1e-6)
+
+    # 2. Strict post-cutoff boundary: 2026-09-01T00:00:00Z -> settled bars 18Z..23Z (indices 0..5).
+    post_origin = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    post_win = extract_window(
+        panel,
+        origin_ts=post_origin,
+        target="log_rv_gk",
+        context_len=4,
+        horizon=3,
+        calendar=empty_cal,
+        encoder=encoder,
+    )
+    assert post_win.leakage_regime == "STRICT_POST_CUTOFF"
+    assert np.array_equal(post_win.past_targets, panel.targets["log_rv_gk"][:, 2:6])
+    assert not np.isclose(post_win.past_targets[0, -1], panel.targets["log_rv_gk"][0, 6])
+    assert np.array_equal(
+        post_win.target_hours,
+        np.array(
+            ["2026-09-01T00:00:00", "2026-09-01T01:00:00", "2026-09-01T02:00:00"],
+            dtype="datetime64[s]",
+        ),
+    )
+
+    # 3. Mid-hour origin (00:30Z): 00:00Z bar closes at 01:00Z > 00:30Z, so 00:00Z is STILL excluded
+    mid_win = extract_window(
+        panel,
+        origin_ts=datetime(2026, 9, 1, 0, 30, tzinfo=UTC),
+        target="log_rv_gk",
+        context_len=4,
+        horizon=1,
+        calendar=empty_cal,
+        encoder=encoder,
+    )
+    assert np.array_equal(mid_win.past_targets, panel.targets["log_rv_gk"][:, 2:6])
+
+    # 4. live_mode=True tags LIVE_PREREGISTERED; naive origin_ts raises ValueError
+    live_win = extract_window(
+        panel,
+        origin_ts=post_origin,
+        target="log_rv_gk",
+        context_len=4,
+        horizon=2,
+        calendar=empty_cal,
+        encoder=encoder,
+        live_mode=True,
+    )
+    assert live_win.leakage_regime == "LIVE_PREREGISTERED"
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        extract_window(
+            panel,
+            origin_ts=datetime(2026, 9, 1, 0, 0),
+            target="log_rv_gk",
+            context_len=4,
+            horizon=2,
+            calendar=empty_cal,
+            encoder=encoder,
+        )
+
+
+def test_binary_spike_encoder_dst_and_known_before_guard() -> None:
+    """Seam S2: verify BinarySpikeEncoder across EDT/EST DST, known_before_utc, and variate cap."""
+    cal = load_calendar(CALENDAR_PATH, tier="tier1_core")
+    encoder = BinarySpikeEncoder()
+    assert isinstance(encoder, CovariateEncoder)
+    assert encoder.name == "binary_spike"
+
+    probe_ts = np.array(
+        [
+            "2026-10-28T17:00:00",  # 0: FOMC EDT - 1h
+            "2026-10-28T18:00:00",  # 1: FOMC EDT shock_hour (14:00 EDT = 18:00Z)
+            "2026-10-28T19:00:00",  # 2: FOMC EDT + 1h
+            "2026-12-04T12:00:00",  # 3: NFP EST - 1h
+            "2026-12-04T13:00:00",  # 4: NFP EST shock_hour (08:30 EST = 13:30Z -> 13:00Z)
+            "2026-12-04T14:00:00",  # 5: NFP EST + 1h
+            "2026-12-09T18:00:00",  # 6: FOMC EST - 1h
+            "2026-12-09T19:00:00",  # 7: FOMC EST shock_hour (14:00 EST = 19:00Z)
+            "2026-12-09T20:00:00",  # 8: FOMC EST + 1h
+        ],
+        dtype="datetime64[s]",
+    )
+
+    origin_all_known = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    encoded = encoder.encode(probe_ts, origin_ts=origin_all_known, calendar=cal)
+    assert isinstance(encoded, EncodedCovariates)
+    assert encoded.values.dtype == np.float32
+    assert encoded.values.shape == (len(probe_ts), 7)  # 2 HoD + 5 tier1_core families
+    assert encoded.channel_names[:2] == ("hod_sin", "hod_cos")
+    assert len(encoded.channel_names) == 7
+
+    fomc_col = next(i for i, name in enumerate(encoded.channel_names) if name.endswith("FOMC"))
+    nfp_col = next(i for i, name in enumerate(encoded.channel_names) if name.endswith("NFP"))
+
+    # Exact EDT (18:00Z) and EST (19:00Z) FOMC spikes, zero on +/-1h neighbors
+    assert np.array_equal(
+        encoded.values[:, fomc_col],
+        np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+    )
+    # Exact EST (13:00Z) NFP spike, zero on +/-1h neighbors
+    assert np.array_equal(
+        encoded.values[:, nfp_col],
+        np.array([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    # Independent HoD Fourier literals: 18:00Z -> (-1, 0), 12:00Z -> (0, -1)
+    assert np.allclose(encoded.values[1, :2], [-1.0, 0.0], atol=1e-6)
+    assert np.allclose(encoded.values[3, :2], [0.0, -1.0], atol=1e-6)
+
+    # Prefix Invariance: encoding prefix equals slicing full encoding
+    prefix_encoded = encoder.encode(probe_ts[:5], origin_ts=origin_all_known, calendar=cal)
+    assert np.array_equal(prefix_encoded.values, encoded.values[:5])
+
+    # known_before_utc guard: 2026-12-09_FOMC known_before_utc == 2026-11-09T19:00:00Z
+    dec_fomc = next(ev for ev in cal.events if ev.event_id == "2026-12-09_FOMC")
+    just_before = encoder.encode(
+        probe_ts,
+        origin_ts=dec_fomc.known_before_utc - timedelta(seconds=1),
+        calendar=cal,
+    )
+    exactly_at = encoder.encode(
+        probe_ts,
+        origin_ts=dec_fomc.known_before_utc,
+        calendar=cal,
+    )
+    # Channel schema remains stable (C=7), Oct FOMC stays 1.0, Dec FOMC masked until known_before
+    assert just_before.channel_names == encoded.channel_names
+    assert just_before.values[1, fomc_col] == 1.0
+    assert just_before.values[7, fomc_col] == 0.0
+    assert exactly_at.values[7, fomc_col] == 1.0
+
+    # End-to-end h=2 live-lock future_covariates on Dec 4 NFP (origin=12:00Z, shock=13:00Z)
+    valid_bar = (100.0, 102.0, 99.0, 101.0, 10_000.0)
+    dec4_ts = [f"2026-12-04T{h:02d}:00:00Z" for h in range(8, 15)]
+    dec4_panel = build_panel(
+        PanelSpec(
+            panel_id="crypto_nfp_probe",
+            schedule="CRYPTO_24x7",
+            symbols=("BTCUSDT",),
+            negative_controls={},
+        ),
+        feed=InMemoryFeed({"BTCUSDT": _make_ohlcv_frame(dec4_ts, [valid_bar] * len(dec4_ts))}),
+        start_utc=datetime(2026, 12, 4, 8, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 4, 15, 0, tzinfo=UTC),
+    )
+    nfp_win = extract_window(
+        dec4_panel,
+        origin_ts=datetime(2026, 12, 4, 12, 0, tzinfo=UTC),
+        target="log_rv_gk",
+        context_len=4,
+        horizon=2,
+        calendar=cal,
+        encoder=encoder,
+        live_mode=True,
+    )
+    assert nfp_win.past_covariates.shape == (7, 4)
+    assert nfp_win.future_covariates.shape == (7, 2)
+    assert nfp_win.future_covariates[nfp_col, 0] == 0.0  # h=1 -> 12:00Z
+    assert nfp_win.future_covariates[nfp_col, 1] == 1.0  # h=2 -> 13:00Z (NFP shock_hour)
+
+    # VariateLimitError exact boundary: 25 symbols + 7 covariates = 32 (OK), 26 + 7 = 33 (REJECT)
+    def _build_crypto_n_symbols(count: int) -> Any:
+        syms = tuple(f"SYM{i:02d}USDT" for i in range(count))
+        frames = {
+            sym: _make_ohlcv_frame(
+                ["2026-12-04T10:00:00Z", "2026-12-04T11:00:00Z"],
+                [valid_bar, valid_bar],
+            )
+            for sym in syms
+        }
+        return build_panel(
+            PanelSpec(
+                panel_id=f"crypto_{count}",
+                schedule="CRYPTO_24x7",
+                symbols=syms,
+                negative_controls={},
+            ),
+            feed=InMemoryFeed(frames),
+            start_utc=datetime(2026, 12, 4, 10, 0, tzinfo=UTC),
+            end_utc=datetime(2026, 12, 4, 12, 0, tzinfo=UTC),
+        )
+
+    panel_32 = _build_crypto_n_symbols(25)
+    win_32 = extract_window(
+        panel_32,
+        origin_ts=datetime(2026, 12, 4, 12, 0, tzinfo=UTC),
+        target="log_rv_gk",
+        context_len=2,
+        horizon=1,
+        calendar=cal,
+        encoder=encoder,
+    )
+    assert len(win_32.symbols) + len(win_32.covariate_names) == 32
+
+    panel_33 = _build_crypto_n_symbols(26)
+    with pytest.raises(VariateLimitError):
+        extract_window(
+            panel_33,
+            origin_ts=datetime(2026, 12, 4, 12, 0, tzinfo=UTC),
+            target="log_rv_gk",
+            context_len=2,
+            horizon=1,
+            calendar=cal,
+            encoder=encoder,
+        )
+
+
+def test_extract_window_ffill_policy_underfill_and_expanding_mode() -> None:
+    """Seam S2: verify <=24 causal ffill (including leading seed), >24 error, underfill & None."""
+    start_utc = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    n_bars = 40
+    timestamps = [
+        (start_utc + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M:%SZ") for i in range(n_bars)
+    ]
+
+    def _build_gap_panel(zero_vol_start: int, zero_vol_len: int) -> Any:
+        btc_rows: list[tuple[float, float, float, float, float]] = []
+        eth_rows: list[tuple[float, float, float, float, float]] = []
+        for i in range(n_bars):
+            spread = 1.0 + 0.05 * (i % 7)
+            vol = 0.0 if (zero_vol_start <= i < zero_vol_start + zero_vol_len) else 10_000.0
+            btc_rows.append((100.0, 100.0 + spread, 100.0 - spread, 100.0, vol))
+            # Simulate a real 4% futures roll-gap (> 2.5%) on ETHUSDT starting at bar 15
+            if i == 15:
+                eth_rows.append((104.0, 109.0, 103.0, 104.0, 20_000.0))
+            elif i > 15:
+                eth_rows.append((104.0, 105.0 + 0.02 * i, 103.0 - 0.02 * i, 104.0, 20_000.0))
+            else:
+                eth_rows.append((100.0, 101.0 + 0.02 * i, 99.0 - 0.02 * i, 100.0, 20_000.0))
+
+        return build_panel(
+            CRYPTO_PANEL_SPEC,
+            feed=InMemoryFeed(
+                {
+                    "BTCUSDT": _make_ohlcv_frame(timestamps, btc_rows),
+                    "ETHUSDT": _make_ohlcv_frame(timestamps, eth_rows),
+                }
+            ),
+            start_utc=start_utc,
+            end_utc=start_utc + timedelta(hours=n_bars),
+        )
+
+    cal = MacroCalendar(events=(), schema_version="1.0.0")
+    encoder = HoDFourierEncoder()
+
+    # 1. Exact 24 consecutive ZERO_VOLUME bars (bars 4..27) starting at window index 0
+    #    origin_ts = bar 34 -> settled bars 0..33; context_len = 30 -> window bars 4..33.
+    #    Window indices 0..23 on BTCUSDT are ZERO_VOLUME and must seed from panel bar 3!
+    panel_24 = _build_gap_panel(zero_vol_start=4, zero_vol_len=24)
+    origin_34 = start_utc + timedelta(hours=34)
+    seed_ilar = float(panel_24.targets["ilar_gk"][0, 3])
+    assert math.isfinite(seed_ilar)
+    assert np.all(np.isnan(panel_24.targets["ilar_gk"][0, 4:28]))
+
+    win_ilar = extract_window(
+        panel_24,
+        origin_ts=origin_34,
+        target="ilar_gk",
+        context_len=30,
+        horizon=2,
+        calendar=cal,
+        encoder=encoder,
+        max_ffill_bars=24,
+    )
+    assert np.all(np.isfinite(win_ilar.past_targets))
+    # Leading 24 masked bars filled causally from earlier panel bar 3
+    assert np.allclose(win_ilar.past_targets[0, :24], seed_ilar, atol=1e-12)
+    # Bar 28 (window index 24) resumes its true realized value
+    assert np.isclose(win_ilar.past_targets[0, 24], panel_24.targets["ilar_gk"][0, 28], atol=1e-12)
+    # Raw past_hygiene preserves ZERO_VOLUME bits and source panel stays unmutated
+    assert np.all(win_ilar.past_hygiene[0, :24] == HygieneFlag.ZERO_VOLUME)
+    assert np.all(np.isnan(panel_24.targets["ilar_gk"][0, 4:28]))
+    # ETHUSDT ROLL_GAP at panel bar 15 (window index 11) is causally forward-filled from bar 14
+    assert bool(win_ilar.past_hygiene[1, 11] & HygieneFlag.ROLL_GAP)
+    assert np.isclose(
+        win_ilar.past_targets[1, 11],
+        panel_24.targets["ilar_gk"][1, 14],
+        atol=1e-12,
+    )
+    assert not np.isclose(
+        win_ilar.past_targets[1, 11],
+        panel_24.targets["ilar_gk"][1, 15],
+        atol=1e-6,
+    )
+
+    # 2. 25 consecutive ZERO_VOLUME bars (bars 4..28) raises InsufficientValidHistoryError for ilar
+    panel_25 = _build_gap_panel(zero_vol_start=4, zero_vol_len=25)
+    # 2a. All 25 leading masked bars inside window
+    with pytest.raises(InsufficientValidHistoryError):
+        extract_window(
+            panel_25,
+            origin_ts=origin_34,
+            target="ilar_gk",
+            context_len=30,
+            horizon=2,
+            calendar=cal,
+            encoder=encoder,
+            max_ffill_bars=24,
+        )
+    # 2b. 25 consecutive masked bars strictly inside window (context_len=34 starts at bar 0)
+    with pytest.raises(InsufficientValidHistoryError):
+        extract_window(
+            panel_25,
+            origin_ts=origin_34,
+            target="ilar_gk",
+            context_len=34,
+            horizon=2,
+            calendar=cal,
+            encoder=encoder,
+            max_ffill_bars=24,
+        )
+    # 2c. 25 consecutive masked bars straddling start_idx (5 pre-window + 20 leading in-window)
+    with pytest.raises(InsufficientValidHistoryError):
+        extract_window(
+            panel_25,
+            origin_ts=origin_34,
+            target="ilar_gk",
+            context_len=25,
+            horizon=2,
+            calendar=cal,
+            encoder=encoder,
+            max_ffill_bars=24,
+        )
+    # 2d. Same 25 ZERO_VOLUME bars DO NOT invalidate log_rv_gk (only ROLL_GAP on ETH is filled)
+    win_rv = extract_window(
+        panel_25,
+        origin_ts=origin_34,
+        target="log_rv_gk",
+        context_len=30,
+        horizon=2,
+        calendar=cal,
+        encoder=encoder,
+        max_ffill_bars=24,
+    )
+    assert np.allclose(win_rv.past_targets[0], panel_25.targets["log_rv_gk"][0, 4:34], atol=1e-12)
+    assert np.isclose(
+        win_rv.past_targets[1, 11],
+        panel_25.targets["log_rv_gk"][1, 14],
+        atol=1e-12,
+    )
+
+    # 3. Leading masked bar with no prior valid bar in panel -> InsufficientValidHistoryError
+    panel_no_seed = _build_gap_panel(zero_vol_start=0, zero_vol_len=3)
+    with pytest.raises(InsufficientValidHistoryError):
+        extract_window(
+            panel_no_seed,
+            origin_ts=origin_34,
+            target="ilar_gk",
+            context_len=None,
+            horizon=2,
+            calendar=cal,
+            encoder=encoder,
+        )
+
+    # 4. underfill_policy="strict" vs "truncate_and_record" (only 34 settled bars < 100 requested)
+    with pytest.raises(UnderfilledContextError):
+        extract_window(
+            panel_24,
+            origin_ts=origin_34,
+            target="ilar_gk",
+            context_len=100,
+            horizon=2,
+            calendar=cal,
+            encoder=encoder,
+            underfill_policy="strict",
+        )
+
+    trunc_win = extract_window(
+        panel_24,
+        origin_ts=origin_34,
+        target="ilar_gk",
+        context_len=100,
+        horizon=2,
+        calendar=cal,
+        encoder=encoder,
+        underfill_policy="truncate_and_record",
+    )
+    assert trunc_win.requested_context_len == 100
+    assert trunc_win.actual_context_len == 34
+    assert trunc_win.underfilled is True
+    assert trunc_win.past_targets.shape == (2, 34)
+    assert trunc_win.past_covariates.shape == (2, 34)
+    assert np.all(np.isfinite(trunc_win.past_targets))
+
+    # 5. Expanding mode (context_len=None) returns all settled history < origin_ts
+    exp_win = extract_window(
+        panel_24,
+        origin_ts=origin_34,
+        target="ilar_gk",
+        context_len=None,
+        horizon=2,
+        calendar=cal,
+        encoder=encoder,
+    )
+    assert exp_win.requested_context_len is None
+    assert exp_win.actual_context_len == 34
+    assert exp_win.underfilled is False
+    assert exp_win.past_targets.shape == (2, 34)
+    assert exp_win.past_hygiene.shape == (2, 34)
+    assert np.all(np.isfinite(exp_win.past_targets))
 
