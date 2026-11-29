@@ -71,6 +71,7 @@ _PROBE_SYMBOL_BY_FAMILY: Mapping[str, str] = {
 _STRICT_PER_EVENT_FAMILIES: frozenset[str] = frozenset({"FOMC", "CPI", "NFP"})
 _MIN_SAME_HOUR_CALM_BARS: int = 5
 _MIN_WEEKLY_FAMILY_EVENTS: int = 5
+_SUSTAINED_TURMOIL_MIN_PREV_RATIO: float = 0.75
 
 
 def floor_utc_hour(dt: datetime) -> datetime:
@@ -265,7 +266,9 @@ def validate_calendar_alignment(
         probe_same_hour_median[probe] = hour_medians
 
     family_uplifts: dict[str, list[float]] = defaultdict(list)
-    family_records: dict[str, list[tuple[str, float, float | None]]] = defaultdict(list)
+    family_records: dict[
+        str, list[tuple[str, float, float | None, float | None]]
+    ] = defaultdict(list)
     checked_events = 0
 
     for ev in calendar.events:
@@ -289,12 +292,18 @@ def validate_calendar_alignment(
         rv_prev = float(log_rv_gk[asset_idx, pos_prev])
         uplift_prev = math.exp(rv_shock - rv_prev)
 
-        same_hr_base = probe_same_hour_median[probe].get(ev.shock_hour.astimezone(UTC).hour)
+        shock_utc_hour = ev.shock_hour.astimezone(UTC).hour
+        same_hr_base = probe_same_hour_median[probe].get(shock_utc_hour)
         uplift_same_hr = math.exp(rv_shock - same_hr_base) if same_hr_base is not None else None
+        prev_hr_base = probe_same_hour_median[probe].get((shock_utc_hour - 1) % 24)
+        prev_base = prev_hr_base if prev_hr_base is not None else same_hr_base
+        prev_uplift_vs_calm = math.exp(rv_prev - prev_base) if prev_base is not None else None
 
         checked_events += 1
         family_uplifts[ev.event_family].append(uplift_prev)
-        family_records[ev.event_family].append((ev.event_id, uplift_prev, uplift_same_hr))
+        family_records[ev.event_family].append(
+            (ev.event_id, uplift_prev, uplift_same_hr, prev_uplift_vs_calm)
+        )
 
     median_uplift_by_family: dict[str, float] = {
         fam: float(np.median(vals)) for fam, vals in sorted(family_uplifts.items())
@@ -304,15 +313,31 @@ def validate_calendar_alignment(
     for fam, records in family_records.items():
         fam_median = median_uplift_by_family[fam]
         if fam in _STRICT_PER_EVENT_FAMILIES:
-            for event_id, uplift_prev, uplift_same_hr in records:
-                effective_uplift = uplift_same_hr if uplift_same_hr is not None else uplift_prev
-                if effective_uplift < min_uplift_ratio:
+            for event_id, uplift_prev, uplift_same_hr, prev_uplift_vs_calm in records:
+                if fam_median < min_uplift_ratio and uplift_prev < min_uplift_ratio:
                     flagged.append(event_id)
+                    continue
+                if uplift_same_hr is not None and uplift_same_hr < min_uplift_ratio:
+                    flagged.append(event_id)
+                    continue
+                if uplift_prev < min_uplift_ratio:
+                    # Allow genuine elevated-baseline turmoil (e.g., macro crash already active
+                    # at h-1 and sustained at shock_hour) while still catching +1h DST aftershocks
+                    # where volatility drops sharply below h-1.
+                    is_elevated_prior_turmoil = (
+                        uplift_same_hr is not None
+                        and uplift_same_hr >= min_uplift_ratio
+                        and uplift_prev >= _SUSTAINED_TURMOIL_MIN_PREV_RATIO
+                        and prev_uplift_vs_calm is not None
+                        and prev_uplift_vs_calm >= min_uplift_ratio
+                    )
+                    if not is_elevated_prior_turmoil:
+                        flagged.append(event_id)
         else:
             # Weekly energy inventory releases can occasionally print in-line with consensus;
             # flag individual dates only if the family median fails or sample size is tiny.
             if fam_median < min_uplift_ratio or len(records) < _MIN_WEEKLY_FAMILY_EVENTS:
-                for event_id, uplift_prev, _ in records:
+                for event_id, uplift_prev, _, _ in records:
                     if uplift_prev < min_uplift_ratio:
                         flagged.append(event_id)
 

@@ -574,4 +574,114 @@ def test_load_calendar_dst_and_alignment_validator() -> None:
     assert "2026-12-04_NFP" not in bad_report.flagged_event_ids
 
 
+def test_validate_calendar_alignment_flags_dst_aftershock_and_allows_elevated_turmoil() -> None:
+    """With >=5 calm same-hour bars, flag +1h aftershocks without false-flagging turmoil bars."""
+    a_calm = 0.005
+
+    def bar_with_rv_scale(scale: float) -> tuple[float, float, float, float, float]:
+        half_range = a_calm * math.sqrt(scale)
+        return (
+            100.0,
+            100.0 * math.exp(half_range),
+            100.0 * math.exp(-half_range),
+            100.0,
+            10_000.0,
+        )
+
+    ts_list: list[str] = []
+    rows: list[tuple[float, float, float, float, float]] = []
+
+    # 6 calm days covering 12:00Z, 13:00Z, 17:00Z, 18:00Z, 19:00Z -> >=5 calm same-hour bars each
+    for day in range(1, 7):
+        for hour in (12, 13, 17, 18, 19):
+            ts_list.append(f"2026-10-{day:02d}T{hour:02d}:00:00Z")
+            rows.append(bar_with_rv_scale(1.0))
+
+    # Two normal FOMC days (18:00Z = 4.0x calm) so FOMC family median stays >= 1.5x
+    for day in (10, 12):
+        ts_list.extend([f"2026-10-{day:02d}T17:00:00Z", f"2026-10-{day:02d}T18:00:00Z"])
+        rows.extend([bar_with_rv_scale(1.0), bar_with_rv_scale(4.0)])
+
+    # +1h DST-shifted FOMC day: true shock at 18:00Z (10x calm), aftershock at 19:00Z (3x calm)
+    # -> uplift_prev = 0.30x (< 0.75), uplift_same_hr = 3.0x (>= 1.5): MUST be flagged!
+    ts_list.extend(
+        [
+            "2026-10-28T17:00:00Z",
+            "2026-10-28T18:00:00Z",
+            "2026-10-28T19:00:00Z",
+        ]
+    )
+    rows.extend([bar_with_rv_scale(1.0), bar_with_rv_scale(10.0), bar_with_rv_scale(3.0)])
+
+    # Two normal NFP days (13:00Z = 4.0x calm) + one elevated-baseline turmoil NFP day
+    # (12:00Z = 13.0x calm, 13:00Z = 11.5x calm -> uplift_prev ~ 0.885x, uplift_same_hr = 11.5x)
+    for day in (15, 16):
+        ts_list.extend([f"2026-10-{day:02d}T12:00:00Z", f"2026-10-{day:02d}T13:00:00Z"])
+        rows.extend([bar_with_rv_scale(1.0), bar_with_rv_scale(4.0)])
+    ts_list.extend(["2026-10-20T12:00:00Z", "2026-10-20T13:00:00Z"])
+    rows.extend([bar_with_rv_scale(13.0), bar_with_rv_scale(11.5)])
+
+    spec = PanelSpec(
+        panel_id="synthetic_zn_same_hr_guard",
+        schedule="CME_23x5",
+        symbols=("ZN=F",),
+        negative_controls={},
+    )
+    panel = build_panel(
+        spec,
+        feed=InMemoryFeed({"ZN=F": _make_ohlcv_frame(ts_list, rows)}),
+        start_utc=datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 10, 30, 0, 0, tzinfo=UTC),
+    )
+
+    def mk_event(eid: str, family: str, shock_iso: str) -> MacroEvent:
+        shock = datetime.fromisoformat(shock_iso.replace("Z", "+00:00"))
+        return MacroEvent(
+            event_id=eid,
+            event_family=family,  # type: ignore[arg-type]
+            scheduled_utc=shock,
+            shock_hour=shock,
+            known_before_utc=shock - timedelta(days=30),
+            source_ref="synthetic test",
+        )
+
+    # 1. +1h DST-shifted aftershock bar MUST be flagged even with healthy family median
+    shifted_cal = MacroCalendar(
+        events=(
+            mk_event("2026-10-10_FOMC", "FOMC", "2026-10-10T18:00:00Z"),
+            mk_event("2026-10-12_FOMC", "FOMC", "2026-10-12T18:00:00Z"),
+            mk_event("2026-10-28_FOMC_PLUS1H", "FOMC", "2026-10-28T19:00:00Z"),
+        ),
+        schema_version="1.0.0",
+    )
+    shifted_report = validate_calendar_alignment(panel, shifted_cal, min_uplift_ratio=1.5)
+    assert shifted_report.passed is False
+    assert "2026-10-28_FOMC_PLUS1H" in shifted_report.flagged_event_ids
+    assert "2026-10-10_FOMC" not in shifted_report.flagged_event_ids
+    assert "2026-10-12_FOMC" not in shifted_report.flagged_event_ids
+
+    # 2. Genuine elevated-baseline turmoil bar (prev=13x, shock=11.5x) MUST NOT be falsely flagged
+    turmoil_cal = MacroCalendar(
+        events=(
+            mk_event("2026-10-15_NFP", "NFP", "2026-10-15T13:00:00Z"),
+            mk_event("2026-10-16_NFP", "NFP", "2026-10-16T13:00:00Z"),
+            mk_event("2026-10-20_NFP_TURMOIL", "NFP", "2026-10-20T13:00:00Z"),
+        ),
+        schema_version="1.0.0",
+    )
+    turmoil_report = validate_calendar_alignment(panel, turmoil_cal, min_uplift_ratio=1.5)
+    assert turmoil_report.passed is True
+    assert turmoil_report.flagged_event_ids == ()
+
+    # 3. When fam_median < min_uplift_ratio, all low uplift_prev events in that family are flagged
+    low_median_cal = MacroCalendar(
+        events=(mk_event("2026-10-20_NFP_SOLO", "NFP", "2026-10-20T13:00:00Z"),),
+        schema_version="1.0.0",
+    )
+    low_median_report = validate_calendar_alignment(panel, low_median_cal, min_uplift_ratio=1.5)
+    assert low_median_report.passed is False
+    assert low_median_report.flagged_event_ids == ("2026-10-20_NFP_SOLO",)
+
+
+
 
