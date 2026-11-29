@@ -82,6 +82,7 @@ from macroshock.preregister._crypto import (
 )
 
 FeedFactory = Callable[[str], OHLCVFeed]
+ForecasterFactory = Callable[[str], Forecaster]
 ForecasterMode = Literal["all", "timesfm3", "log_har", "fake"]
 
 PANEL_CACHE_SCHEMA_VERSION: str = "1.0"
@@ -109,14 +110,21 @@ def _replay_start_for_panel(
     context_len: int | None,
     underfill_policy: UnderfillPolicy,
 ) -> datetime:
-    """Return earliest replay origin >= TIMESFM3_CUTOFF_UTC satisfying strict context_len."""
+    """Return earliest replay origin >= TIMESFM3_CUTOFF_UTC satisfying settled-bar history."""
     replay_start = TIMESFM3_CUTOFF_UTC
-    if (
-        underfill_policy == "strict"
-        and context_len is not None
-        and len(panel.timestamps_utc) >= context_len
-    ):
-        ts_secs = np.asarray(panel.timestamps_utc, dtype="datetime64[s]").astype(np.int64)
+    n_bars = len(panel.timestamps_utc)
+    if n_bars == 0:
+        return replay_start
+
+    ts_secs = np.asarray(panel.timestamps_utc, dtype="datetime64[s]").astype(np.int64)
+    # Any origin requires at least 1 settled bar (bar_open + 1h <= origin_ts).
+    min_settled_origin = _EPOCH_UTC + timedelta(seconds=int(ts_secs[0]) + 3600)
+    if min_settled_origin > replay_start:
+        replay_start = min_settled_origin
+
+    if underfill_policy == "strict" and context_len is not None:
+        if n_bars < context_len:
+            return _EPOCH_UTC + timedelta(seconds=int(ts_secs[-1]) + 3600)
         min_strict_origin = _EPOCH_UTC + timedelta(
             seconds=int(ts_secs[context_len - 1]) + 3600
         )
@@ -361,14 +369,15 @@ class _SealJob:
 
 def _build_seal_jobs(mode: ForecasterMode, contexts: tuple[int, ...]) -> tuple[_SealJob, ...]:
     jobs: list[_SealJob] = []
+    # Fast CPU baseline first so fast locks are never delayed behind GPU replays.
+    if mode in ("all", "log_har"):
+        jobs.append(_SealJob("log_har", None, ("native",)))
     if mode in ("all", "timesfm3"):
         for ctx in contexts:
             jobs.append(_SealJob("timesfm3", ctx, ("native", "ecc_pure")))
     elif mode == "fake":
         for ctx in contexts:
             jobs.append(_SealJob("fake", ctx, ("native", "ecc_pure")))
-    if mode in ("all", "log_har"):
-        jobs.append(_SealJob("log_har", None, ("native",)))
     return tuple(jobs)
 
 
@@ -431,7 +440,12 @@ def _cmd_validate_cal(args: argparse.Namespace) -> int:
     return 0 if report.passed else 1
 
 
-def _cmd_seal(args: argparse.Namespace, *, clock: Clock) -> int:
+def _cmd_seal(
+    args: argparse.Namespace,
+    *,
+    clock: Clock,
+    forecaster_factory: ForecasterFactory | None = None,
+) -> int:
     tier = cast(CalendarTier, args.tier)
     calendar = load_calendar(Path(args.calendar), tier=tier)
     event = _find_event(calendar, args.event)
@@ -464,17 +478,32 @@ def _cmd_seal(args: argparse.Namespace, *, clock: Clock) -> int:
             f"clock={format_utc_iso(now_utc)} status={window_status}"
         )
         planned = 0
-        for spec in specs:
-            for target in targets:
-                for job in jobs:
-                    ctx_label = f"ctx{job.context_len}" if job.context_len is not None else "expand"
-                    for policy in job.policies:
-                        planned += 1
-                        print(
-                            f"  plan[{planned:02d}]: {event.event_id} | {spec.panel_id} | "
-                            f"{target} | {job.forecaster_key} | {ctx_label} | {policy} | "
-                            f"h{horizon_step}"
-                        )
+        # Phase 1: fast native locks (log_har first, then single-window LiveOrigin native)
+        for job in jobs:
+            if "native" not in job.policies:
+                continue
+            ctx_label = f"ctx{job.context_len}" if job.context_len is not None else "expand"
+            for spec in specs:
+                for target in targets:
+                    planned += 1
+                    print(
+                        f"  plan[{planned:02d}]: {event.event_id} | {spec.panel_id} | "
+                        f"{target} | {job.forecaster_key} | {ctx_label} | native | "
+                        f"h{horizon_step}"
+                    )
+        # Phase 2: post-cutoff ECC-Pure replays (horizon-aligned offset only)
+        for job in jobs:
+            if "ecc_pure" not in job.policies:
+                continue
+            ctx_label = f"ctx{job.context_len}" if job.context_len is not None else "expand"
+            for spec in specs:
+                for target in targets:
+                    planned += 1
+                    print(
+                        f"  plan[{planned:02d}]: {event.event_id} | {spec.panel_id} | "
+                        f"{target} | {job.forecaster_key} | {ctx_label} | ecc_pure | "
+                        f"h{horizon_step}"
+                    )
         print(f"[DRY-RUN] Total planned locks: {planned} (no files written)")
         return 0
 
@@ -495,27 +524,65 @@ def _cmd_seal(args: argparse.Namespace, *, clock: Clock) -> int:
     encoder = BinarySpikeEncoder(families=families)
 
     forecasters: dict[str, Forecaster] = {}
-    if any(j.forecaster_key == "timesfm3" for j in jobs):
-        forecasters["timesfm3"] = TimesFM3Forecaster(
-            TimesFM3Config(
-                model_id=args.model_id,
-                multivariate=True,
-                horizon=horizon,
+    for key in dict.fromkeys(j.forecaster_key for j in jobs):
+        if forecaster_factory is not None:
+            forecasters[key] = forecaster_factory(key)
+        elif key == "timesfm3":
+            forecasters[key] = TimesFM3Forecaster(
+                TimesFM3Config(
+                    model_id=args.model_id,
+                    multivariate=True,
+                    horizon=horizon,
+                )
             )
-        )
-    if any(j.forecaster_key == "fake" for j in jobs):
-        forecasters["fake"] = FakeForecaster(name="fake_mv_t3", license_tag="APACHE_2_0")
-    if any(j.forecaster_key == "log_har" for j in jobs):
-        forecasters["log_har"] = LogHARHoDForecaster(use_calendar=True, alpha=1.0)
+        elif key == "fake":
+            forecasters[key] = FakeForecaster(name="fake_mv_t3", license_tag="APACHE_2_0")
+        elif key == "log_har":
+            forecasters[key] = LogHARHoDForecaster(use_calendar=True, alpha=1.0)
+        else:
+            raise ValueError(f"Unsupported forecaster key: {key!r}")
 
-    replay_offsets = tuple(sorted({-1, 0, 1, 2, -(horizon_step - 1)}))
+    loaded_panels: dict[str, PanelDataset] = {
+        spec.panel_id: load_panel_cache(cache_dir, spec.panel_id) for spec in specs
+    }
+    # Only query the exact horizon-aligned shock offset -(horizon_step - 1) so post-shock
+    # neighbors (0, +1, +2) do not burn live GPU budget without contributing h-step residuals.
+    replay_offsets: tuple[int, ...] = (-(horizon_step - 1),)
     sealed_count = 0
 
-    for spec in specs:
-        panel = load_panel_cache(cache_dir, spec.panel_id)
-        for target in targets:
-            for job in jobs:
-                forecaster = forecasters[job.forecaster_key]
+    def _seal_live_calibrated(cal_run: Any, policy: str) -> None:
+        nonlocal sealed_count
+        live_cal_bundle = cal_run.bundles[-1]
+        if live_cal_bundle.origin_ts != live_origin_ts:
+            raise RuntimeError(
+                f"Expected final calibrated bundle at {live_origin_ts.isoformat()}, "
+                f"got {live_cal_bundle.origin_ts.isoformat()}"
+            )
+        receipt = seal_lock(
+            live_cal_bundle,
+            event=event,
+            horizon_step=horizon_step,
+            policy_name=policy,
+            output_dir=output_dir,
+            clock=clock,
+        )
+        sealed_count += 1
+        print(
+            f"Sealed [{sealed_count:02d}] {receipt.lock_id} "
+            f"sha256={receipt.sha256[:16]} -> {receipt.lock_path}"
+        )
+
+    pending_ecc_jobs: list[
+        tuple[PanelDataset, _SealJob, ExperimentCellSpec, Forecaster, ForecastRun]
+    ] = []
+
+    # Phase 1: Seal all fast locks first (log_har CPU baseline, then single-window LiveOrigin
+    # native locks) before running any multi-origin ECC-Pure post-cutoff GPU replay.
+    for job in jobs:
+        forecaster = forecasters[job.forecaster_key]
+        for spec in specs:
+            panel = loaded_panels[spec.panel_id]
+            for target in targets:
                 cell_spec = ExperimentCellSpec(
                     panel_id=spec.panel_id,
                     target=target,
@@ -533,77 +600,59 @@ def _cmd_seal(args: argparse.Namespace, *, clock: Clock) -> int:
                     checkpoint_dir=checkpoint_dir,
                 )
 
-                replay_run: ForecastRun | None = None
+                if "native" in job.policies:
+                    native_cal = OnlineCalibrationEngine.run(
+                        live_run,
+                        panel=panel,
+                        calendar=calendar,
+                        calibrator=NativeCalibrator(name="native"),
+                        warmup_before_utc=None,
+                    )
+                    _seal_live_calibrated(native_cal, "native")
+
                 if "ecc_pure" in job.policies:
-                    replay_start = _replay_start_for_panel(
-                        panel,
-                        context_len=job.context_len,
-                        underfill_policy=underfill_policy,
-                    )
-                    if live_origin_ts > replay_start:
-                        replay_run = run_rolling_forecasts(
-                            panel,
-                            calendar=calendar,
-                            forecaster=forecaster,
-                            spec=cell_spec,
-                            schedule=EventAnchorGrid(
-                                start_utc=replay_start,
-                                end_utc=live_origin_ts,
-                                neighbor_offsets=replay_offsets,
-                                calm_sample_size=80,
-                                seed=42,
-                            ),
-                            checkpoint_dir=checkpoint_dir,
-                        )
+                    pending_ecc_jobs.append((panel, job, cell_spec, forecaster, live_run))
 
-                for policy in job.policies:
-                    if policy == "native":
-                        cal_run = OnlineCalibrationEngine.run(
-                            live_run,
-                            panel=panel,
-                            calendar=calendar,
-                            calibrator=NativeCalibrator(name="native"),
-                            warmup_before_utc=None,
-                        )
-                    elif policy == "ecc_pure":
-                        replay_bundles = () if replay_run is None else replay_run.bundles
-                        combined_run = ForecastRun(
-                            cell_id=live_run.cell_id,
-                            spec=cell_spec,
-                            forecaster_name=forecaster.name,
-                            license_tag=forecaster.license_tag,
-                            bundles=replay_bundles + live_run.bundles,
-                        )
-                        cal_run = OnlineCalibrationEngine.run(
-                            combined_run,
-                            panel=panel,
-                            calendar=calendar,
-                            calibrator=ECCCalibrator(name="ecc_pure"),
-                            warmup_before_utc=None,
-                        )
-                    else:
-                        raise ValueError(f"Unsupported live calibration policy: {policy!r}")
+    # Phase 2: Execute strict post-cutoff (>= 2026-09-01) ECC-Pure replays and seal locks.
+    for panel, job, cell_spec, forecaster, live_run in pending_ecc_jobs:
+        replay_start = _replay_start_for_panel(
+            panel,
+            context_len=job.context_len,
+            underfill_policy=underfill_policy,
+        )
+        replay_run: ForecastRun | None = None
+        if live_origin_ts > replay_start:
+            replay_run = run_rolling_forecasts(
+                panel,
+                calendar=calendar,
+                forecaster=forecaster,
+                spec=cell_spec,
+                schedule=EventAnchorGrid(
+                    start_utc=replay_start,
+                    end_utc=live_origin_ts,
+                    neighbor_offsets=replay_offsets,
+                    calm_sample_size=80,
+                    seed=42,
+                ),
+                checkpoint_dir=checkpoint_dir,
+            )
 
-                    live_cal_bundle = cal_run.bundles[-1]
-                    if live_cal_bundle.origin_ts != live_origin_ts:
-                        raise RuntimeError(
-                            f"Expected final calibrated bundle at {live_origin_ts.isoformat()}, "
-                            f"got {live_cal_bundle.origin_ts.isoformat()}"
-                        )
-
-                    receipt = seal_lock(
-                        live_cal_bundle,
-                        event=event,
-                        horizon_step=horizon_step,
-                        policy_name=policy,
-                        output_dir=output_dir,
-                        clock=clock,
-                    )
-                    sealed_count += 1
-                    print(
-                        f"Sealed [{sealed_count:02d}] {receipt.lock_id} "
-                        f"sha256={receipt.sha256[:16]} -> {receipt.lock_path}"
-                    )
+        replay_bundles = () if replay_run is None else replay_run.bundles
+        combined_run = ForecastRun(
+            cell_id=live_run.cell_id,
+            spec=cell_spec,
+            forecaster_name=forecaster.name,
+            license_tag=forecaster.license_tag,
+            bundles=replay_bundles + live_run.bundles,
+        )
+        ecc_cal = OnlineCalibrationEngine.run(
+            combined_run,
+            panel=panel,
+            calendar=calendar,
+            calibrator=ECCCalibrator(name="ecc_pure"),
+            warmup_before_utc=None,
+        )
+        _seal_live_calibrated(ecc_cal, "ecc_pure")
 
     print(f"Sealed {sealed_count} lock(s) into {output_dir}")
     return 0
@@ -892,6 +941,7 @@ def main(
     *,
     clock: Clock = utc_now,
     feed_factory: FeedFactory | None = None,
+    forecaster_factory: ForecasterFactory | None = None,
 ) -> int:
     """CLI entrypoint returning process exit status (0 on success, non-zero on error)."""
     parser = build_parser()
@@ -903,7 +953,7 @@ def main(
         if args.command == "validate-cal":
             return _cmd_validate_cal(args)
         if args.command == "seal":
-            return _cmd_seal(args, clock=clock)
+            return _cmd_seal(args, clock=clock, forecaster_factory=forecaster_factory)
         if args.command == "score":
             return _cmd_score(args, clock=clock)
         raise ValueError(f"Unknown command: {args.command!r}")

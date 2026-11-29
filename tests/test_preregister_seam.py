@@ -945,9 +945,12 @@ def test_cli_seal_ecc_pure_replays_only_post_cutoff_and_forged_late_lock_rejecte
     native_q90 = native_data["predictions"]["BTCUSDT"]["q90"]
     ecc_q90 = ecc_data["predictions"]["BTCUSDT"]["q90"]
 
-    # FakeForecaster predicts ~(-7.0 + 0.05 + 0.4) = -6.55; if pre-cutoff (+1.0) had leaked,
-    # ecc_q90 - native_q90 would exceed +3.0. Under strict post-cutoff ECC-Pure it stays < 1.0!
-    assert abs(ecc_q90 - native_q90) < 1.0
+    # FakeForecaster predicts q90_raw = -7.0 + 0.05 + 0.40 = -6.55 at h=2.
+    # Post-cutoff post_nfp (-6.50) gives exact h=2 residual +0.05 -> ECC-Pure shift = +0.05.
+    # Pre-cutoff pre_nfp (+1.00, residual +7.55) MUST be excluded; zero replay would give +0.00.
+    assert native_q90 == pytest.approx(-6.55, abs=1e-9)
+    assert ecc_q90 == pytest.approx(native_q90 + 0.05, abs=1e-9)
+    assert ecc_q90 != native_q90
 
     # Even if an attacker re-hashes a forged lock with sealed_at >= target_hour, score_lock rejects!
     forged_data = json.loads(native_path.read_text(encoding="utf-8"))
@@ -970,3 +973,236 @@ def test_cli_seal_ecc_pure_replays_only_post_cutoff_and_forged_late_lock_rejecte
             panel=crypto_panel,
             clock=FrozenClock(datetime(2026, 12, 4, 14, 5, tzinfo=UTC)),
         )
+
+
+def test_cli_seal_truncate_and_record_on_post_cutoff_panel(tmp_path: Path) -> None:
+    """Seals cleanly with --underfill-policy truncate_and_record when panel starts >= 2026-09-01."""
+    post_nfp = MacroEvent(
+        event_id="2026-11-06_NFP",
+        event_family="NFP",
+        scheduled_utc=datetime(2026, 11, 6, 13, 30, tzinfo=UTC),
+        shock_hour=datetime(2026, 11, 6, 13, 0, tzinfo=UTC),
+        known_before_utc=datetime(2026, 10, 7, 13, 30, tzinfo=UTC),
+        source_ref="BLS 2026",
+    )
+    cal_path = tmp_path / "cal_post.json"
+    cal_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "events": [
+                    {
+                        "event_id": ev.event_id,
+                        "event_family": ev.event_family,
+                        "scheduled_utc": ev.scheduled_utc.isoformat().replace("+00:00", "Z"),
+                        "shock_hour": ev.shock_hour.isoformat().replace("+00:00", "Z"),
+                        "known_before_utc": ev.known_before_utc.isoformat().replace("+00:00", "Z"),
+                        "source_ref": ev.source_ref,
+                    }
+                    for ev in (post_nfp, DEC4_NFP)
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # First bar is strictly post-cutoff (2026-12-02T03:00Z >= 2026-09-01T00:00Z) with 60 bars
+    # (< calm_sample_size=80 and < context_len=2048), so EventAnchorGrid deterministically visits
+    # ts[0] unless _replay_start_for_panel clamps replay_start >= ts[0] + 1h.
+    start = datetime(2026, 12, 2, 3, 0, tzinfo=UTC)
+    end_excl = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+    n_hours = int((end_excl - start).total_seconds() // 3600)
+    timestamps = [start + timedelta(hours=i) for i in range(n_hours)]
+
+    log_rv_by_sym: dict[str, np.ndarray] = {
+        sym: np.full(n_hours, -7.0, dtype=np.float64) for sym in CRYPTO_PANEL_SPEC.symbols
+    }
+
+    crypto_panel = _make_panel(CRYPTO_PANEL_SPEC, timestamps, log_rv_by_sym)
+    cache_dir = tmp_path / "cache"
+    locks_dir = tmp_path / "locks"
+    save_panel_cache(crypto_panel, cache_dir)
+
+    rc = cli_main(
+        [
+            "seal",
+            "--event",
+            "2026-12-04_NFP",
+            "--calendar",
+            str(cal_path),
+            "--panel",
+            "crypto",
+            "--targets",
+            "log_rv_gk",
+            "--forecaster",
+            "fake",
+            "--contexts",
+            "2048",
+            "--underfill-policy",
+            "truncate_and_record",
+            "--cache-dir",
+            str(cache_dir),
+            "--output-dir",
+            str(locks_dir),
+        ],
+        clock=FrozenClock(datetime(2026, 12, 4, 12, 45, tzinfo=UTC)),
+    )
+    assert rc == 0
+
+    lock_files = sorted(
+        p for p in locks_dir.glob("*.json") if not p.name.endswith(".scorecard.json")
+    )
+    assert len(lock_files) == 2
+    for lf in lock_files:
+        payload = json.loads(lf.read_text(encoding="utf-8"))
+        assert payload["underfilled"] is True
+        assert payload["horizon_step"] == 2
+
+
+def test_cli_seal_horizon_aligned_replay_offsets_and_fast_locks_first(tmp_path: Path) -> None:
+    """Verifies ECC-Pure queries only -(h-1) shock offset and fast locks seal before replay."""
+    post_nfp = MacroEvent(
+        event_id="2026-11-06_NFP",
+        event_family="NFP",
+        scheduled_utc=datetime(2026, 11, 6, 13, 30, tzinfo=UTC),
+        shock_hour=datetime(2026, 11, 6, 13, 0, tzinfo=UTC),
+        known_before_utc=datetime(2026, 10, 7, 13, 30, tzinfo=UTC),
+        source_ref="BLS 2026",
+    )
+    cal_path = tmp_path / "cal_order.json"
+    cal_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "events": [
+                    {
+                        "event_id": ev.event_id,
+                        "event_family": ev.event_family,
+                        "scheduled_utc": ev.scheduled_utc.isoformat().replace("+00:00", "Z"),
+                        "shock_hour": ev.shock_hour.isoformat().replace("+00:00", "Z"),
+                        "known_before_utc": ev.known_before_utc.isoformat().replace("+00:00", "Z"),
+                        "source_ref": ev.source_ref,
+                    }
+                    for ev in (post_nfp, DEC4_NFP)
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    start = datetime(2026, 10, 20, 0, 0, tzinfo=UTC)
+    end_excl = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+    n_hours = int((end_excl - start).total_seconds() // 3600)
+    timestamps = [start + timedelta(hours=i) for i in range(n_hours)]
+    post_idx = timestamps.index(post_nfp.shock_hour)
+
+    log_rv_by_sym: dict[str, np.ndarray] = {}
+    for sym in CRYPTO_PANEL_SPEC.symbols:
+        arr = np.full(n_hours, -7.0, dtype=np.float64)
+        arr[post_idx] = -6.5
+        log_rv_by_sym[sym] = arr
+
+    crypto_panel = _make_panel(CRYPTO_PANEL_SPEC, timestamps, log_rv_by_sym)
+    cache_dir = tmp_path / "cache"
+    locks_dir = tmp_path / "locks"
+    save_panel_cache(crypto_panel, cache_dir)
+
+    live_origin_ts = DEC4_NFP.shock_hour - timedelta(hours=1)
+    call_log: list[tuple[str, list[datetime], list[str]]] = []
+
+    class _SpyForecaster:
+        def __init__(self, key: str, inner: FakeForecaster) -> None:
+            self._key = key
+            self._inner = inner
+
+        @property
+        def name(self) -> str:
+            return self._inner.name
+
+        @property
+        def license_tag(self) -> LicenseTag:
+            return self._inner.license_tag
+
+        def forecast_batch(
+            self,
+            windows: list,
+            *,
+            quantiles: tuple[float, ...] = DEFAULT_QUANTILES,
+        ) -> list[ForecastBundle]:
+            existing_locks = (
+                sorted(p.name for p in locks_dir.glob("*.json")) if locks_dir.exists() else []
+            )
+            call_log.append((self._key, [w.origin_ts for w in windows], existing_locks))
+            return self._inner.forecast_batch(windows, quantiles=quantiles)
+
+    def forecaster_factory(key: str) -> _SpyForecaster:
+        if key == "timesfm3":
+            return _SpyForecaster(
+                key,
+                FakeForecaster(name="timesfm3_mv", license_tag="NON_COMMERCIAL_RESEARCH_ONLY"),
+            )
+        if key == "log_har":
+            return _SpyForecaster(
+                key,
+                FakeForecaster(name="log_har_hod_cal", license_tag="APACHE_2_0"),
+            )
+        return _SpyForecaster(key, FakeForecaster(name="fake_mv_t3", license_tag="APACHE_2_0"))
+
+    rc = cli_main(
+        [
+            "seal",
+            "--event",
+            "2026-12-04_NFP",
+            "--calendar",
+            str(cal_path),
+            "--panel",
+            "crypto",
+            "--targets",
+            "log_rv_gk",
+            "--forecaster",
+            "all",
+            "--contexts",
+            "24",
+            "--cache-dir",
+            str(cache_dir),
+            "--output-dir",
+            str(locks_dir),
+        ],
+        clock=FrozenClock(datetime(2026, 12, 4, 12, 45, tzinfo=UTC)),
+        forecaster_factory=forecaster_factory,
+    )
+    assert rc == 0
+
+    # Collect all replay origins queried by timesfm3 (< live_origin_ts)
+    replay_calls = [
+        (key, origins, existing)
+        for key, origins, existing in call_log
+        if key == "timesfm3" and any(ts < live_origin_ts for ts in origins)
+    ]
+    assert replay_calls, "Expected ECC-Pure replay forecast_batch calls"
+
+    all_replay_origins = {ts for _, origins, _ in replay_calls for ts in origins}
+    # (a) Only -(h-1) = -1h offset before post_nfp is queried; 0, +1, +2 post-shock neighbors absent
+    assert post_nfp.shock_hour - timedelta(hours=1) in all_replay_origins
+    assert post_nfp.shock_hour not in all_replay_origins
+    assert post_nfp.shock_hour + timedelta(hours=1) not in all_replay_origins
+    assert post_nfp.shock_hour + timedelta(hours=2) not in all_replay_origins
+
+    # (b) Before the very first ECC-Pure replay call begins, BOTH log_har and timesfm3 native
+    # locks must ALREADY be written on disk!
+    first_replay_existing = replay_calls[0][2]
+    assert any(
+        "log_har_hod_cal" in name and "__native__h2.json" in name
+        for name in first_replay_existing
+    )
+    assert any("timesfm3_mv__ctx24__native__h2.json" in name for name in first_replay_existing)
+    assert not any("__ecc_pure__h2.json" in name for name in first_replay_existing)
+
+    # All 3 locks present on disk at completion (log_har native, timesfm3 native, timesfm3 ecc_pure)
+    final_locks = sorted(p.name for p in locks_dir.glob("*.json"))
+    assert len(final_locks) == 3
+    assert any("timesfm3_mv__ctx24__ecc_pure__h2.json" in name for name in final_locks)
