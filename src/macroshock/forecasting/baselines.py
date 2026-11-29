@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,6 +50,7 @@ class UnivariateFMRequest:
 UnivariateFMBackend = Callable[[UnivariateFMRequest], np.ndarray]
 
 _RefitCacheKey = tuple[str, tuple[str, ...], str, int, tuple[float, ...], tuple[str, ...]]
+_FullRefitCacheKey = tuple[_RefitCacheKey, int, bytes]
 
 
 @dataclass(frozen=True)
@@ -61,14 +63,11 @@ class _FittedAssetHorizonModel:
     fallback_quantiles: np.ndarray | None
 
 
-@dataclass(frozen=True)
-class _CausalRefitCacheEntry:
-    """Strictly causal cached model snapshot fit on the first ``len_fit`` settled bars."""
-
-    len_fit: int
-    origin_ts: datetime
-    prefix_hash: bytes
-    models: tuple[tuple[_FittedAssetHorizonModel, ...], ...]
+def _resolve_causal_fit_len(actual_context_len: int, stride: int) -> int:
+    """Snap training prefix length deterministically to a causal stride boundary <= L_actual."""
+    if stride <= 1 or actual_context_len < stride:
+        return actual_context_len
+    return (actual_context_len // stride) * stride
 
 
 def _compute_prefix_hash(
@@ -87,80 +86,45 @@ def _compute_prefix_hash(
 
 
 class _CausalRefitCache:
-    """Strictly causal refit cache permitting reuse only from earlier prefixes within stride."""
+    """Strictly causal LRU refit cache keyed by (metadata, deterministic fit_len, prefix_hash)."""
 
-    def __init__(self, refit_every_n_bars: int, *, max_entries_per_key: int = 8) -> None:
+    def __init__(self, refit_every_n_bars: int, *, max_entries: int = 32) -> None:
         self._stride = refit_every_n_bars
-        self._max_entries = max_entries_per_key
-        self._entries: dict[_RefitCacheKey, list[_CausalRefitCacheEntry]] = {}
+        self._max_entries = max_entries
+        self._entries: OrderedDict[
+            _FullRefitCacheKey, tuple[tuple[_FittedAssetHorizonModel, ...], ...]
+        ] = OrderedDict()
 
     def lookup(
         self,
         key: _RefitCacheKey,
         *,
-        actual_context_len: int,
-        origin_ts: datetime,
-        past_targets: np.ndarray,
-        past_hygiene: np.ndarray,
-        past_cov: np.ndarray,
+        fit_len: int,
+        prefix_hash: bytes,
     ) -> tuple[tuple[_FittedAssetHorizonModel, ...], ...] | None:
         if self._stride <= 1:
             return None
-        candidates = self._entries.get(key)
-        if not candidates:
-            return None
-        best_entry: _CausalRefitCacheEntry | None = None
-        for entry in candidates:
-            # Never reuse a fit from MORE bars than available now or from a later origin_ts.
-            if entry.len_fit > actual_context_len:
-                continue
-            if actual_context_len - entry.len_fit >= self._stride:
-                continue
-            if entry.origin_ts > origin_ts:
-                continue
-            if best_entry is not None and entry.len_fit <= best_entry.len_fit:
-                continue
-            prefix_hash = _compute_prefix_hash(
-                past_targets, past_hygiene, past_cov, entry.len_fit
-            )
-            if prefix_hash == entry.prefix_hash:
-                best_entry = entry
-        return best_entry.models if best_entry is not None else None
+        full_key: _FullRefitCacheKey = (key, fit_len, prefix_hash)
+        models = self._entries.get(full_key)
+        if models is not None:
+            self._entries.move_to_end(full_key)
+        return models
 
     def store(
         self,
         key: _RefitCacheKey,
         *,
-        len_fit: int,
-        origin_ts: datetime,
-        past_targets: np.ndarray,
-        past_hygiene: np.ndarray,
-        past_cov: np.ndarray,
+        fit_len: int,
+        prefix_hash: bytes,
         models: tuple[tuple[_FittedAssetHorizonModel, ...], ...],
     ) -> None:
         if self._stride <= 1:
             return
-        prefix_hash = _compute_prefix_hash(past_targets, past_hygiene, past_cov, len_fit)
-        entry = _CausalRefitCacheEntry(
-            len_fit=len_fit,
-            origin_ts=origin_ts,
-            prefix_hash=prefix_hash,
-            models=models,
-        )
-        bucket = self._entries.get(key, [])
-        bucket = [
-            existing
-            for existing in bucket
-            if not (
-                existing.len_fit == len_fit
-                and existing.origin_ts == origin_ts
-                and existing.prefix_hash == prefix_hash
-            )
-        ]
-        bucket.append(entry)
-        if len(bucket) > self._max_entries:
-            bucket = bucket[-self._max_entries :]
-        self._entries[key] = bucket
+        full_key: _FullRefitCacheKey = (key, fit_len, prefix_hash)
+        self._entries[full_key] = models
+        self._entries.move_to_end(full_key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
 
 
 class FakeForecaster:
@@ -304,6 +268,8 @@ def _extract_window_inputs(
     n_assets = len(win.symbols)
     if n_assets < 1:
         raise ValueError("CausalWindow.symbols must be non-empty")
+    if len(win.target_hours) < 1:
+        raise ValueError("CausalWindow.target_hours must be non-empty")
     past_targets = np.asarray(win.past_targets, dtype=np.float64)
     if (
         past_targets.ndim != 2
@@ -312,6 +278,11 @@ def _extract_window_inputs(
     ):
         raise ValueError(
             f"CausalWindow.past_targets shape {past_targets.shape} does not match "
+            f"(A={n_assets}, L={win.actual_context_len})"
+        )
+    if win.past_hygiene.shape != (n_assets, win.actual_context_len):
+        raise ValueError(
+            f"CausalWindow.past_hygiene shape {win.past_hygiene.shape} does not match "
             f"(A={n_assets}, L={win.actual_context_len})"
         )
     if not bool(np.all(np.isfinite(past_targets))):
@@ -614,26 +585,27 @@ class LogHARHoDForecaster:
         return bundles
 
 
-class QuantileRegForecaster:
-    """Expanding per-asset direct causal L1 QuantileRegressor baseline (no public fit(), ADR-0003).
+class _ExpandingQuantileForecasterBase:
+    """Shared Seam 3 scaffold for causal expanding quantile baselines with stride-aligned caching.
 
-    Uses Corsi HAR (1, 6, 24, 168) rolling-average lags + HoD + optional calendar covariates,
-    direct per-horizon estimation (h = 1..H), and strictly causal periodic refit caching.
+    When ``refit_every_n_bars > 1`` (intended for expanding ``context_len=None`` windows), training
+    prefixes snap deterministically to ``(actual_context_len // stride) * stride`` so checkpoint
+    resume is bit-identical across arbitrary chunk sizes while prediction features always use the
+    full settled history up to ``origin_ts``.
     """
+
+    _uses_panel_mean: bool = False
 
     def __init__(
         self,
-        use_calendar: bool = True,
-        alpha: float = 0.01,
         *,
-        refit_every_n_bars: int = 1,
-        min_samples: int = 10,
-        name: str | None = None,
+        use_calendar: bool,
+        refit_every_n_bars: int,
+        min_samples: int,
+        name: str,
     ) -> None:
         if not isinstance(use_calendar, bool):
             raise ValueError(f"use_calendar must be a bool, got {use_calendar!r}")
-        if isinstance(alpha, bool) or not math.isfinite(float(alpha)) or float(alpha) < 0.0:
-            raise ValueError(f"alpha must be finite and >= 0, got {alpha!r}")
         if (
             isinstance(refit_every_n_bars, bool)
             or not isinstance(refit_every_n_bars, int)
@@ -644,19 +616,13 @@ class QuantileRegForecaster:
             )
         if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 2:
             raise ValueError(f"min_samples must be an int >= 2, got {min_samples!r}")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{type(self).__name__}.name must be a non-empty str, got {name!r}")
 
         self._use_calendar = use_calendar
-        self._alpha = float(alpha)
         self._refit_every_n_bars = refit_every_n_bars
         self._min_samples = min_samples
-        if name is not None:
-            self._name = name
-        else:
-            base_name = "quantile_reg_cal" if use_calendar else "quantile_reg"
-            self._name = base_name if self._alpha == 0.01 else f"{base_name}_a{self._alpha:g}"
-        if not self._name:
-            raise ValueError("QuantileRegForecaster.name must be non-empty")
-
+        self._name = name
         self._cache = _CausalRefitCache(refit_every_n_bars)
         self._fit_count: int = 0
 
@@ -671,10 +637,6 @@ class QuantileRegForecaster:
     @property
     def use_calendar(self) -> bool:
         return self._use_calendar
-
-    @property
-    def alpha(self) -> float:
-        return self._alpha
 
     @property
     def refit_every_n_bars(self) -> int:
@@ -694,6 +656,163 @@ class QuantileRegForecaster:
         past_targets: np.ndarray,
         past_hygiene: np.ndarray,
         past_cov: np.ndarray,
+        panel_mean: np.ndarray | None,
+        target_kind: str,
+        n_horizon: int,
+        canonical_q: tuple[float, ...],
+        q_arr: np.ndarray,
+    ) -> tuple[tuple[_FittedAssetHorizonModel, ...], ...]:
+        raise NotImplementedError
+
+    def forecast_batch(
+        self,
+        windows: Sequence[CausalWindow],
+        *,
+        quantiles: tuple[float, ...] = DEFAULT_QUANTILES,
+    ) -> list[ForecastBundle]:
+        canonical_q = validate_quantiles(quantiles)
+        if not windows:
+            return []
+        q_arr = np.asarray(canonical_q, dtype=np.float64)
+        bundles: list[ForecastBundle] = []
+
+        for win in windows:
+            past_targets, past_cov, fut_cov, selected_cov_names = _extract_window_inputs(
+                win, use_calendar=self._use_calendar
+            )
+            n_assets = len(win.symbols)
+            n_horizon = len(win.target_hours)
+            n_quantiles = len(canonical_q)
+            panel_mean = (
+                np.ascontiguousarray(past_targets.mean(axis=0), dtype=np.float64)
+                if self._uses_panel_mean
+                else None
+            )
+
+            fit_len = _resolve_causal_fit_len(win.actual_context_len, self._refit_every_n_bars)
+            cache_key: _RefitCacheKey = (
+                win.panel_id,
+                win.symbols,
+                win.target_kind,
+                n_horizon,
+                canonical_q,
+                selected_cov_names,
+            )
+            prefix_hash = (
+                _compute_prefix_hash(past_targets, win.past_hygiene, past_cov, fit_len)
+                if self._refit_every_n_bars > 1
+                else b""
+            )
+            models = self._cache.lookup(cache_key, fit_len=fit_len, prefix_hash=prefix_hash)
+            if models is None:
+                fit_targets = past_targets[:, :fit_len]
+                fit_hygiene = win.past_hygiene[:, :fit_len]
+                fit_cov = past_cov[:, :fit_len]
+                fit_panel_mean = panel_mean[:fit_len] if panel_mean is not None else None
+                models = self._fit_window_models(
+                    past_targets=fit_targets,
+                    past_hygiene=fit_hygiene,
+                    past_cov=fit_cov,
+                    panel_mean=fit_panel_mean,
+                    target_kind=win.target_kind,
+                    n_horizon=n_horizon,
+                    canonical_q=canonical_q,
+                    q_arr=q_arr,
+                )
+                self._fit_count += 1
+                self._cache.store(
+                    cache_key,
+                    fit_len=fit_len,
+                    prefix_hash=prefix_hash,
+                    models=models,
+                )
+
+            values = np.empty((n_assets, n_horizon, n_quantiles), dtype=np.float64)
+            for asset_idx in range(n_assets):
+                y = past_targets[asset_idx]
+                for h_idx in range(n_horizon):
+                    values[asset_idx, h_idx, :] = _predict_from_fitted_model(
+                        models[asset_idx][h_idx],
+                        y=y,
+                        panel_mean=panel_mean,
+                        fut_cov_h=fut_cov[:, h_idx],
+                    )
+
+            if not bool(np.all(np.isfinite(values))):
+                raise NonFiniteForecastError(
+                    f"{type(self).__name__} ({self._name}) produced non-finite quantiles at "
+                    f"origin_ts={win.origin_ts.isoformat()}"
+                )
+            repaired_values, crossing_fixed_count = _repair_quantile_crossings(values)
+
+            bundles.append(
+                ForecastBundle(
+                    panel_id=win.panel_id,
+                    origin_ts=win.origin_ts,
+                    target_hours=win.target_hours.copy(),
+                    symbols=win.symbols,
+                    target_kind=win.target_kind,
+                    quantiles=canonical_q,
+                    values=repaired_values,
+                    forecaster_name=self._name,
+                    license_tag=self.license_tag,
+                    leakage_regime=win.leakage_regime,
+                    crossing_fixed_count=crossing_fixed_count,
+                    underfilled=win.underfilled,
+                    actual_context_len=win.actual_context_len,
+                )
+            )
+
+        return bundles
+
+
+class QuantileRegForecaster(_ExpandingQuantileForecasterBase):
+    """Expanding per-asset direct causal L1 QuantileRegressor baseline (no public fit(), ADR-0003).
+
+    Uses Corsi HAR (1, 6, 24, 168) rolling-average lags + HoD + optional calendar covariates,
+    direct per-horizon estimation (h = 1..H), and deterministic stride-aligned causal refit caching
+    (for expanding ``context_len=None`` windows).
+    """
+
+    _uses_panel_mean: bool = False
+
+    def __init__(
+        self,
+        use_calendar: bool = True,
+        alpha: float = 0.01,
+        *,
+        refit_every_n_bars: int = 1,
+        min_samples: int = 10,
+        name: str | None = None,
+    ) -> None:
+        if isinstance(alpha, bool) or not math.isfinite(float(alpha)) or float(alpha) < 0.0:
+            raise ValueError(f"alpha must be finite and >= 0, got {alpha!r}")
+        self._alpha = float(alpha)
+        if name is not None:
+            resolved_name = name
+        else:
+            base_name = "quantile_reg_cal" if use_calendar else "quantile_reg"
+            resolved_name = (
+                base_name if self._alpha == 0.01 else f"{base_name}_a{self._alpha:g}"
+            )
+        super().__init__(
+            use_calendar=use_calendar,
+            refit_every_n_bars=refit_every_n_bars,
+            min_samples=min_samples,
+            name=resolved_name,
+        )
+
+    @property
+    def alpha(self) -> float:
+        return self._alpha
+
+    def _fit_window_models(
+        self,
+        *,
+        past_targets: np.ndarray,
+        past_hygiene: np.ndarray,
+        past_cov: np.ndarray,
+        panel_mean: np.ndarray | None,
         target_kind: str,
         n_horizon: int,
         canonical_q: tuple[float, ...],
@@ -754,111 +873,19 @@ class QuantileRegForecaster:
                 )
             all_models.append(tuple(horizon_models))
 
-        self._fit_count += 1
         return tuple(all_models)
 
-    def forecast_batch(
-        self,
-        windows: Sequence[CausalWindow],
-        *,
-        quantiles: tuple[float, ...] = DEFAULT_QUANTILES,
-    ) -> list[ForecastBundle]:
-        canonical_q = validate_quantiles(quantiles)
-        if not windows:
-            return []
-        q_arr = np.asarray(canonical_q, dtype=np.float64)
-        bundles: list[ForecastBundle] = []
 
-        for win in windows:
-            past_targets, past_cov, fut_cov, selected_cov_names = _extract_window_inputs(
-                win, use_calendar=self._use_calendar
-            )
-            n_assets = len(win.symbols)
-            n_horizon = len(win.target_hours)
-            n_quantiles = len(canonical_q)
-
-            cache_key: _RefitCacheKey = (
-                win.panel_id,
-                win.symbols,
-                win.target_kind,
-                n_horizon,
-                canonical_q,
-                selected_cov_names,
-            )
-            models = self._cache.lookup(
-                cache_key,
-                actual_context_len=win.actual_context_len,
-                origin_ts=win.origin_ts,
-                past_targets=past_targets,
-                past_hygiene=win.past_hygiene,
-                past_cov=past_cov,
-            )
-            if models is None:
-                models = self._fit_window_models(
-                    past_targets=past_targets,
-                    past_hygiene=win.past_hygiene,
-                    past_cov=past_cov,
-                    target_kind=win.target_kind,
-                    n_horizon=n_horizon,
-                    canonical_q=canonical_q,
-                    q_arr=q_arr,
-                )
-                self._cache.store(
-                    cache_key,
-                    len_fit=win.actual_context_len,
-                    origin_ts=win.origin_ts,
-                    past_targets=past_targets,
-                    past_hygiene=win.past_hygiene,
-                    past_cov=past_cov,
-                    models=models,
-                )
-
-            values = np.empty((n_assets, n_horizon, n_quantiles), dtype=np.float64)
-            for asset_idx in range(n_assets):
-                y = past_targets[asset_idx]
-                for h_idx in range(n_horizon):
-                    values[asset_idx, h_idx, :] = _predict_from_fitted_model(
-                        models[asset_idx][h_idx],
-                        y=y,
-                        panel_mean=None,
-                        fut_cov_h=fut_cov[:, h_idx],
-                    )
-
-            if not bool(np.all(np.isfinite(values))):
-                raise NonFiniteForecastError(
-                    f"QuantileRegForecaster ({self._name}) produced non-finite quantiles at "
-                    f"origin_ts={win.origin_ts.isoformat()}"
-                )
-            repaired_values, crossing_fixed_count = _repair_quantile_crossings(values)
-
-            bundles.append(
-                ForecastBundle(
-                    panel_id=win.panel_id,
-                    origin_ts=win.origin_ts,
-                    target_hours=win.target_hours.copy(),
-                    symbols=win.symbols,
-                    target_kind=win.target_kind,
-                    quantiles=canonical_q,
-                    values=repaired_values,
-                    forecaster_name=self._name,
-                    license_tag=self.license_tag,
-                    leakage_regime=win.leakage_regime,
-                    crossing_fixed_count=crossing_fixed_count,
-                    underfilled=win.underfilled,
-                    actual_context_len=win.actual_context_len,
-                )
-            )
-
-        return bundles
-
-
-class LightGBMForecaster:
+class LightGBMForecaster(_ExpandingQuantileForecasterBase):
     """Expanding per-asset direct causal LightGBM quantile baseline (no public fit(), ADR-0003).
 
     Features per asset: own Corsi HAR (1, 6, 24, 168) rolling means, compact strictly causal
     cross-asset panel context (panel_mean_rv_lag1, panel_mean_rv_lag24), HoD, and optional
-    macro calendar covariates. Supports strictly causal periodic refit caching.
+    macro calendar covariates. Supports deterministic stride-aligned causal refit caching
+    (for expanding ``context_len=None`` windows).
     """
+
+    _uses_panel_mean: bool = True
 
     def __init__(
         self,
@@ -873,8 +900,6 @@ class LightGBMForecaster:
         seed: int = 42,
         name: str | None = None,
     ) -> None:
-        if not isinstance(use_calendar, bool):
-            raise ValueError(f"use_calendar must be a bool, got {use_calendar!r}")
         if isinstance(n_estimators, bool) or not isinstance(n_estimators, int) or n_estimators < 1:
             raise ValueError(f"n_estimators must be an int >= 1, got {n_estimators!r}")
         if (
@@ -893,65 +918,29 @@ class LightGBMForecaster:
             raise ValueError(
                 f"min_child_samples must be an int >= 1, got {min_child_samples!r}"
             )
-        if (
-            isinstance(refit_every_n_bars, bool)
-            or not isinstance(refit_every_n_bars, int)
-            or refit_every_n_bars < 1
-        ):
-            raise ValueError(
-                f"refit_every_n_bars must be an int >= 1, got {refit_every_n_bars!r}"
-            )
-        if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 2:
-            raise ValueError(f"min_samples must be an int >= 2, got {min_samples!r}")
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise ValueError(f"seed must be an int, got {seed!r}")
 
-        self._use_calendar = use_calendar
         self._n_estimators = n_estimators
         self._learning_rate = float(learning_rate)
         self._num_leaves = num_leaves
         self._min_child_samples = min_child_samples
-        self._refit_every_n_bars = refit_every_n_bars
-        self._min_samples = min_samples
         self._seed = seed
-        self._name = (
+        resolved_name = (
             name
             if name is not None
             else ("lgbm_quantile_cal" if use_calendar else "lgbm_quantile")
         )
-        if not self._name:
-            raise ValueError("LightGBMForecaster.name must be non-empty")
-
-        self._cache = _CausalRefitCache(refit_every_n_bars)
-        self._fit_count: int = 0
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def license_tag(self) -> LicenseTag:
-        return "APACHE_2_0"
-
-    @property
-    def use_calendar(self) -> bool:
-        return self._use_calendar
-
-    @property
-    def refit_every_n_bars(self) -> int:
-        return self._refit_every_n_bars
-
-    @property
-    def min_samples(self) -> int:
-        return self._min_samples
+        super().__init__(
+            use_calendar=use_calendar,
+            refit_every_n_bars=refit_every_n_bars,
+            min_samples=min_samples,
+            name=resolved_name,
+        )
 
     @property
     def seed(self) -> int:
         return self._seed
-
-    @property
-    def fit_count(self) -> int:
-        return self._fit_count
 
     def _fit_window_models(
         self,
@@ -959,7 +948,7 @@ class LightGBMForecaster:
         past_targets: np.ndarray,
         past_hygiene: np.ndarray,
         past_cov: np.ndarray,
-        panel_mean: np.ndarray,
+        panel_mean: np.ndarray | None,
         target_kind: str,
         n_horizon: int,
         canonical_q: tuple[float, ...],
@@ -967,6 +956,7 @@ class LightGBMForecaster:
     ) -> tuple[tuple[_FittedAssetHorizonModel, ...], ...]:
         from lightgbm import LGBMRegressor
 
+        assert panel_mean is not None
         n_assets, ctx_len = past_targets.shape
         n_cov = past_cov.shape[0]
         invalid_bits = _invalid_hygiene_bits(target_kind)
@@ -1037,104 +1027,7 @@ class LightGBMForecaster:
                 )
             all_models.append(tuple(horizon_models))
 
-        self._fit_count += 1
         return tuple(all_models)
-
-    def forecast_batch(
-        self,
-        windows: Sequence[CausalWindow],
-        *,
-        quantiles: tuple[float, ...] = DEFAULT_QUANTILES,
-    ) -> list[ForecastBundle]:
-        canonical_q = validate_quantiles(quantiles)
-        if not windows:
-            return []
-        q_arr = np.asarray(canonical_q, dtype=np.float64)
-        bundles: list[ForecastBundle] = []
-
-        for win in windows:
-            past_targets, past_cov, fut_cov, selected_cov_names = _extract_window_inputs(
-                win, use_calendar=self._use_calendar
-            )
-            n_assets = len(win.symbols)
-            n_horizon = len(win.target_hours)
-            n_quantiles = len(canonical_q)
-            panel_mean = np.ascontiguousarray(past_targets.mean(axis=0), dtype=np.float64)
-
-            cache_key: _RefitCacheKey = (
-                win.panel_id,
-                win.symbols,
-                win.target_kind,
-                n_horizon,
-                canonical_q,
-                selected_cov_names,
-            )
-            models = self._cache.lookup(
-                cache_key,
-                actual_context_len=win.actual_context_len,
-                origin_ts=win.origin_ts,
-                past_targets=past_targets,
-                past_hygiene=win.past_hygiene,
-                past_cov=past_cov,
-            )
-            if models is None:
-                models = self._fit_window_models(
-                    past_targets=past_targets,
-                    past_hygiene=win.past_hygiene,
-                    past_cov=past_cov,
-                    panel_mean=panel_mean,
-                    target_kind=win.target_kind,
-                    n_horizon=n_horizon,
-                    canonical_q=canonical_q,
-                    q_arr=q_arr,
-                )
-                self._cache.store(
-                    cache_key,
-                    len_fit=win.actual_context_len,
-                    origin_ts=win.origin_ts,
-                    past_targets=past_targets,
-                    past_hygiene=win.past_hygiene,
-                    past_cov=past_cov,
-                    models=models,
-                )
-
-            values = np.empty((n_assets, n_horizon, n_quantiles), dtype=np.float64)
-            for asset_idx in range(n_assets):
-                y = past_targets[asset_idx]
-                for h_idx in range(n_horizon):
-                    values[asset_idx, h_idx, :] = _predict_from_fitted_model(
-                        models[asset_idx][h_idx],
-                        y=y,
-                        panel_mean=panel_mean,
-                        fut_cov_h=fut_cov[:, h_idx],
-                    )
-
-            if not bool(np.all(np.isfinite(values))):
-                raise NonFiniteForecastError(
-                    f"LightGBMForecaster ({self._name}) produced non-finite quantiles at "
-                    f"origin_ts={win.origin_ts.isoformat()}"
-                )
-            repaired_values, crossing_fixed_count = _repair_quantile_crossings(values)
-
-            bundles.append(
-                ForecastBundle(
-                    panel_id=win.panel_id,
-                    origin_ts=win.origin_ts,
-                    target_hours=win.target_hours.copy(),
-                    symbols=win.symbols,
-                    target_kind=win.target_kind,
-                    quantiles=canonical_q,
-                    values=repaired_values,
-                    forecaster_name=self._name,
-                    license_tag=self.license_tag,
-                    leakage_regime=win.leakage_regime,
-                    crossing_fixed_count=crossing_fixed_count,
-                    underfilled=win.underfilled,
-                    actual_context_len=win.actual_context_len,
-                )
-            )
-
-        return bundles
 
 
 def _normalize_univariate_fm_output(
@@ -1237,8 +1130,12 @@ class _LazyTimesFM25Backend:
         try:
             if self._model is None:
                 self._model = model_cls.from_pretrained(self._model_id)
-                if self._device is not None and hasattr(self._model, "to"):
-                    self._model.to(self._device)
+                if self._device is not None:
+                    inner_model = getattr(self._model, "model", None)
+                    if inner_model is not None and hasattr(inner_model, "to"):
+                        inner_model.to(self._device)
+                    elif hasattr(self._model, "to"):
+                        self._model.to(self._device)
 
             req_ctx = int(request.targets.shape[1])
             req_h = int(request.horizon)
@@ -1250,7 +1147,9 @@ class _LazyTimesFM25Backend:
                     cfg_cls(
                         max_context=compile_ctx,
                         max_horizon=compile_h,
+                        per_core_batch_size=1,
                         normalize_inputs=True,
+                        infer_is_positive=False,
                         use_continuous_quantile_head=True,
                         fix_quantile_crossing=True,
                     )
@@ -1323,7 +1222,10 @@ class _LazyChronos2Backend:
                     device_map=device_map,
                 )
 
-            inputs_tensor = torch.as_tensor(request.targets, dtype=torch.float32)
+            inputs_tensor = torch.as_tensor(
+                np.ascontiguousarray(request.targets[None, :, :], dtype=np.float32),
+                dtype=torch.float32,
+            )
             quantiles_list, _ = self._pipeline.predict_quantiles(
                 inputs=inputs_tensor,
                 prediction_length=request.horizon,

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sys
+import types
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1415,5 +1416,255 @@ def test_timesfm25_and_chronos2_contracts_with_fake_backend(
         TimesFM25Forecaster().forecast_batch([win_small])
     with pytest.raises(ImportError, match="chronos"):
         Chronos2Forecaster().forecast_batch([win_small])
+
+
+def test_refit_cache_checkpoint_resume_bit_identical(tmp_path: Path) -> None:
+    """Seam S3: refit_every_n_bars=24 checkpoint resume is bit-identical across chunk sizes."""
+    fomc_target_utc = datetime(2026, 9, 10, 18, 0, tzinfo=UTC)
+    start_utc = fomc_target_utc - timedelta(hours=230)
+    panel, calendar, timestamps = _build_synthetic_ar1_shock_panel(
+        start_utc=start_utc,
+        n_bars=240,
+        fomc_indices=(174, 188, 202, 216),
+        fomc_shock_size=2.5,
+        seed=2027,
+    )
+    spec = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=None,
+        horizon=2,
+        encoder=BinarySpikeEncoder(),
+    )
+    # 26 contiguous hourly origins: L=200..225 (crosses stride boundary 216 under stride=24).
+    dense_sched = DenseContiguousGrid(start_utc=timestamps[200], end_utc=timestamps[226])
+    fast_q = (0.1, 0.5, 0.9)
+
+    class _InterruptAfterFirstBatch:
+        """Thin wrapper raising on the 2nd forecast_batch call to simulate crash after chunk 1."""
+
+        def __init__(self, inner: Forecaster) -> None:
+            self._inner = inner
+            self._calls = 0
+
+        @property
+        def name(self) -> str:
+            return self._inner.name
+
+        @property
+        def license_tag(self):
+            return self._inner.license_tag
+
+        def forecast_batch(self, windows, *, quantiles=DEFAULT_QUANTILES):
+            self._calls += 1
+            if self._calls > 1:
+                raise RuntimeError("Simulated crash after chunk 1")
+            return self._inner.forecast_batch(windows, quantiles=quantiles)
+
+    cases = (
+        (
+            "qr_chunk16",
+            lambda: QuantileRegForecaster(use_calendar=True, alpha=0.01, refit_every_n_bars=24),
+            16,
+        ),
+        (
+            "lgbm_chunk16",
+            lambda: LightGBMForecaster(
+                use_calendar=True, n_estimators=10, refit_every_n_bars=24, seed=42
+            ),
+            16,
+        ),
+        (
+            "lgbm_midstride_chunk10",
+            lambda: LightGBMForecaster(
+                use_calendar=True, n_estimators=10, refit_every_n_bars=24, seed=42
+            ),
+            10,
+        ),
+    )
+
+    for label, factory, chunk_size in cases:
+        ckpt_dir = tmp_path / label
+        uninterrupted_fc = factory()
+        expected_run = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=uninterrupted_fc,
+            spec=spec,
+            schedule=dense_sched,
+            checkpoint_dir=None,
+            chunk_size=chunk_size,
+            quantiles=fast_q,
+        )
+        assert len(expected_run.bundles) == 26
+        assert uninterrupted_fc.fit_count == 2
+
+        with pytest.raises(RuntimeError, match="Simulated crash after chunk 1"):
+            run_rolling_forecasts(
+                panel,
+                calendar=calendar,
+                forecaster=_InterruptAfterFirstBatch(factory()),
+                spec=spec,
+                schedule=dense_sched,
+                checkpoint_dir=ckpt_dir,
+                chunk_size=chunk_size,
+                quantiles=fast_q,
+            )
+
+        resumed_fc = factory()
+        resumed_run = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=resumed_fc,
+            spec=spec,
+            schedule=dense_sched,
+            checkpoint_dir=ckpt_dir,
+            chunk_size=chunk_size,
+            quantiles=fast_q,
+        )
+        assert resumed_run.cell_id == expected_run.cell_id
+        assert len(resumed_run.bundles) == len(expected_run.bundles) == 26
+        for exp_b, got_b in zip(expected_run.bundles, resumed_run.bundles, strict=True):
+            assert got_b.origin_ts == exp_b.origin_ts
+            assert got_b.values.tobytes() == exp_b.values.tobytes()
+
+
+def test_chronos2_and_timesfm25_lazy_backends_runtime_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Seam S3: verify lazy Chronos-2 3D (1, 1, L) tensor input & TimesFM 2.5 ForecastConfig."""
+    assert "torch" not in sys.modules
+    assert "chronos" not in sys.modules
+    assert "timesfm" not in sys.modules
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = np.asarray(arr, dtype=np.float32)
+            self.shape = self._arr.shape
+            self.ndim = self._arr.ndim
+            self.dtype = self._arr.dtype
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return False
+
+        @staticmethod
+        def empty_cache() -> None:
+            pass
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = np.float32
+    fake_torch.cuda = _FakeCuda()
+    fake_torch.as_tensor = lambda x, dtype=None: _FakeTensor(np.asarray(x, dtype=dtype))
+
+    # 1. Chronos2Pipeline.predict_quantiles must receive 3D (batch=1, variates=1, history=L)
+    chronos_seen_shapes: list[tuple[int, ...]] = []
+    chronos_seen_devices: list[str] = []
+
+    class _FakeChronos2Pipeline:
+        @classmethod
+        def from_pretrained(cls, model_id: str, *, device_map: str) -> _FakeChronos2Pipeline:
+            chronos_seen_devices.append(device_map)
+            return cls()
+
+        def predict_quantiles(
+            self,
+            *,
+            inputs: _FakeTensor,
+            prediction_length: int,
+            quantile_levels: list[float],
+        ) -> tuple[list[_FakeTensor], list[_FakeTensor]]:
+            chronos_seen_shapes.append(inputs.shape)
+            if inputs.ndim != 3:
+                raise ValueError(
+                    f"Chronos2Pipeline.predict_quantiles requires 3D inputs, got {inputs.shape}"
+                )
+            last_val = float(inputs.numpy()[0, 0, -1])
+            q_arr = np.asarray(quantile_levels, dtype=np.float32)
+            h_steps = np.arange(prediction_length, dtype=np.float32) * 0.1
+            out = last_val + h_steps[None, :, None] + (q_arr[None, None, :] - 0.5)
+            return [_FakeTensor(out)], [_FakeTensor(out[:, :, 1])]
+
+    fake_chronos = types.ModuleType("chronos")
+    fake_chronos.Chronos2Pipeline = _FakeChronos2Pipeline
+
+    # 2. TimesFM_2p5_200M_torch must receive infer_is_positive=False, per_core_batch_size=1, device
+    tfm25_compiled_configs: list[dict[str, object]] = []
+    tfm25_devices: list[str] = []
+
+    class _FakeInnerModule:
+        def to(self, device: str) -> None:
+            tfm25_devices.append(device)
+
+    class _FakeForecastConfig:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+    class _FakeTimesFM25Model:
+        def __init__(self) -> None:
+            self.model = _FakeInnerModule()
+
+        @classmethod
+        def from_pretrained(cls, model_id: str) -> _FakeTimesFM25Model:
+            return cls()
+
+        def compile(self, cfg: _FakeForecastConfig) -> None:
+            tfm25_compiled_configs.append(cfg.kwargs)
+
+        def forecast(
+            self, *, horizon: int, inputs: list[np.ndarray]
+        ) -> tuple[np.ndarray, np.ndarray]:
+            last_val = float(inputs[0][-1])
+            deciles = np.asarray(DEFAULT_QUANTILES, dtype=np.float64)
+            h_steps = np.arange(horizon, dtype=np.float64) * 0.1
+            # 10 channels: [mean, q10..q90]
+            q_deciles = last_val + h_steps[None, :, None] + (deciles[None, None, :] - 0.5)
+            mean_col = q_deciles[:, :, 4:5]
+            return mean_col[:, :, 0], np.concatenate((mean_col, q_deciles), axis=-1)
+
+    fake_timesfm = types.ModuleType("timesfm")
+    fake_timesfm.TimesFM_2p5_200M_torch = _FakeTimesFM25Model
+    fake_timesfm.ForecastConfig = _FakeForecastConfig
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "chronos", fake_chronos)
+    monkeypatch.setitem(sys.modules, "timesfm", fake_timesfm)
+
+    win = _make_synthetic_causal_window(n_assets=2, n_covariates=0, context_len=35, horizon=2)
+    req_q = (0.1, 0.5, 0.9)
+
+    chronos_fc = Chronos2Forecaster()
+    chronos_bundle = chronos_fc.forecast_batch([win], quantiles=req_q)[0]
+    assert chronos_seen_shapes == [(1, 1, 35), (1, 1, 35)]
+    assert chronos_seen_devices == ["cpu"]
+    assert chronos_bundle.license_tag == "APACHE_2_0"
+    assert chronos_bundle.values.shape == (2, 2, 3)
+    for asset_idx in range(2):
+        expected_q50 = float(win.past_targets[asset_idx, -1].astype(np.float32))
+        assert math.isclose(chronos_bundle.values[asset_idx, 0, 1], expected_q50, abs_tol=1e-5)
+
+    tfm25_fc = TimesFM25Forecaster(device="cpu")
+    tfm25_bundle = tfm25_fc.forecast_batch([win], quantiles=req_q)[0]
+    assert tfm25_devices == ["cpu"]
+    assert len(tfm25_compiled_configs) == 1
+    assert tfm25_compiled_configs[0]["infer_is_positive"] is False
+    assert tfm25_compiled_configs[0]["per_core_batch_size"] == 1
+    assert tfm25_compiled_configs[0]["max_context"] == 64  # patch-32 aligned >= 35
+    assert tfm25_bundle.license_tag == "APACHE_2_0"
+    assert tfm25_bundle.values.shape == (2, 2, 3)
+    for asset_idx in range(2):
+        expected_q50 = float(win.past_targets[asset_idx, -1].astype(np.float32))
+        assert math.isclose(tfm25_bundle.values[asset_idx, 0, 1], expected_q50, abs_tol=1e-5)
+
 
 
