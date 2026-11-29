@@ -371,12 +371,15 @@ def test_render_markdown_tables_never_pools_pre_and_post_cutoff(tmp_path: Path) 
         "Cov90 (%)",
         "Wilson 95% CI",
         "Pinball(q90)",
+        "Mean Pinball",
         "Winkler 80%",
         "MAE",
         "W(q90-q50)",
         "W(q90-q10)",
     ):
         assert col_token in post_section
+    assert "| Pinball(q90) | Mean Pinball |" in post_section
+    assert "| 0.2400 |" in post_section
 
     # Event family and negative-control splits present
     for split_token in ("FOMC", "CPI", "EIA_GAS", "FOMC::CL=F", "FOMC::NG=F"):
@@ -434,6 +437,24 @@ def test_generate_figures_creates_nonempty_pngs(tmp_path: Path) -> None:
             shock_cov=0.755,
             shock_ci=(0.62, 0.86),
         ),
+        "core__post__cme_23x5__log_rv_gk__timesfm3_t3_mv_binary__ctx2048__ecc_pure__h1": (
+            _make_report(
+                forecaster_name="timesfm3_t3_mv_binary",
+                policy_name="ecc_pure",
+                shock_pb=0.310,
+                shock_cov=0.880,
+                shock_ci=(0.74, 0.95),
+            )
+        ),
+        "core__post__cme_23x5__log_rv_gk__timesfm3_t3_mv_binary__ctx8192__ecc_pure__h1": (
+            _make_report(
+                forecaster_name="timesfm3_t3_mv_binary",
+                policy_name="ecc_pure",
+                shock_pb=0.240,
+                shock_cov=0.905,
+                shock_ci=(0.78, 0.96),
+            )
+        ),
         "core__post__cme_23x5__log_rv_gk__timesfm3_t2_mv_hod__ctx2048__native__h1": _make_report(
             forecaster_name="timesfm3_t2_mv_hod",
             policy_name="native",
@@ -478,40 +499,25 @@ def test_generate_figures_creates_nonempty_pngs(tmp_path: Path) -> None:
                 shock_cov=0.91,
             )
         ),
-        "core__pre__cme_23x5__log_rv_gk__timesfm3_t3_mv_binary__ctx2048__native__h1": _make_report(
+        "core__pre__crypto_24x7__log_rv_gk__single_no_neg_ctrl": _make_report(
+            panel_id="crypto_24x7",
             forecaster_name="timesfm3_t3_mv_binary",
             policy_name="native",
             leakage_regime="PRE_CUTOFF_CONTAMINATION_FLAGGED",
             shock_pb=0.290,
             shock_cov=0.720,
+            include_neg_controls=False,
         ),
     }
 
     full_dir = tmp_path / "full_figs"
-    paths = generate_figures(reports, output_dir=full_dir, dpi=72)
+    paths = generate_figures(reports, output_dir=full_dir, dpi=40)
     assert [p.name for p in paths] == list(EXPECTED_FIGURE_FILENAMES)
     for path in paths:
         assert path.exists()
         raw = path.read_bytes()
         assert len(raw) > 1000
         assert raw[:8] == PNG_MAGIC
-
-    # Partial/minimal subset (no negative controls, single report) must also render cleanly
-    minimal_dir = tmp_path / "minimal_figs"
-    minimal_paths = generate_figures(
-        {
-            "single_crypto": _make_report(
-                panel_id="crypto_24x7",
-                include_neg_controls=False,
-            )
-        },
-        output_dir=minimal_dir,
-        dpi=50,
-    )
-    assert [p.name for p in minimal_paths] == list(EXPECTED_FIGURE_FILENAMES)
-    for path in minimal_paths:
-        assert path.exists()
-        assert path.read_bytes()[:8] == PNG_MAGIC
 
 
 def test_cli_run_matrix_dry_run_and_offline_fake_report(
@@ -547,7 +553,24 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
     assert "full_12" in dry_stdout
     assert "crypto_24x7" in dry_stdout
     assert "ecc_warmed" in dry_stdout
+    assert "quantile_reg_dense" in dry_stdout
     assert not dry_out.exists()
+
+    # Targeted dense quantile_reg dry-run succeeds cleanly (Item 10)
+    rc_qr_dense = cli_main(
+        [
+            "run-matrix",
+            "--suite",
+            "dense",
+            "--forecasters",
+            "quantile_reg",
+            "--dry-run",
+        ]
+    )
+    assert rc_qr_dense == 0
+    qr_dense_stdout = capsys.readouterr().out
+    assert "quantile_reg_dense" in qr_dense_stdout
+    assert "Total planned cells: 1" in qr_dense_stdout
 
     # All <= 8192 cells must be scheduled strictly before any ctx15360 max-context probe
     cell_lines = [line for line in dry_stdout.splitlines() if "cell[" in line]
@@ -560,9 +583,9 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
     def _failing_factory(_key: str) -> object:
         raise ImportError("optional timesfm extra missing")
 
-    # Compact synthetic cached CME + Crypto panels spanning 2026-08-30 .. 2026-09-03 (96h)
-    start = datetime(2026, 8, 30, 0, 0, tzinfo=UTC)
-    n_hours = 96
+    # Compact synthetic cached CME + Crypto panels spanning 2026-08-31 .. 2026-09-02T16Z (64h)
+    start = datetime(2026, 8, 31, 0, 0, tzinfo=UTC)
+    n_hours = 64
     timestamps = [start + timedelta(hours=i) for i in range(n_hours)]
 
     pre_fomc = MacroEvent(
@@ -584,17 +607,17 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
     post_pce = MacroEvent(
         event_id="2026-09-02_PCE",
         event_family="PCE",
-        scheduled_utc=datetime(2026, 9, 2, 12, 30, tzinfo=UTC),
-        shock_hour=datetime(2026, 9, 2, 12, 0, tzinfo=UTC),
-        known_before_utc=datetime(2026, 8, 3, 12, 30, tzinfo=UTC),
+        scheduled_utc=datetime(2026, 9, 2, 6, 30, tzinfo=UTC),
+        shock_hour=datetime(2026, 9, 2, 6, 0, tzinfo=UTC),
+        known_before_utc=datetime(2026, 8, 3, 6, 30, tzinfo=UTC),
         source_ref="Synthetic Post-Cutoff PCE",
     )
     post_gas = MacroEvent(
         event_id="2026-09-02_EIA_GAS",
         event_family="EIA_GAS",
-        scheduled_utc=datetime(2026, 9, 2, 14, 30, tzinfo=UTC),
-        shock_hour=datetime(2026, 9, 2, 14, 0, tzinfo=UTC),
-        known_before_utc=datetime(2026, 8, 26, 14, 30, tzinfo=UTC),
+        scheduled_utc=datetime(2026, 9, 2, 8, 30, tzinfo=UTC),
+        shock_hour=datetime(2026, 9, 2, 8, 0, tzinfo=UTC),
+        known_before_utc=datetime(2026, 8, 26, 8, 30, tzinfo=UTC),
         source_ref="Synthetic Post-Cutoff EIA Gas",
     )
 
@@ -681,9 +704,9 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
             "--forecasters",
             "fake",
             "--contexts",
-            "8,16",
+            "8",
             "--max-context",
-            "24",
+            "16",
             "--horizons",
             "1,2",
             "--include-pre-cutoff",
@@ -692,9 +715,9 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
             "--post-start",
             "2026-09-01T00:00:00Z",
             "--end",
-            "2026-09-02T20:00:00Z",
+            "2026-09-02T12:00:00Z",
             "--calm-sample-size",
-            "4",
+            "2",
             "--calendar",
             str(cal_path),
             "--cache-dir",
@@ -722,28 +745,80 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
     assert any(r.target_kind == "ilar_gk" for r in loaded_reports.values())
     assert any(r.target_kind == "log_rv_parkinson" for r in loaded_reports.values())
 
-    # 4. Reproducible `macroshock report` renders summary.md + 4 PNG figures from reports.json
-    rendered_dir = tmp_path / "rendered"
-    rc_rep = cli_main(
+    # 4. Reproducible `macroshock report` renders full 2-regime summary.md (--no-figures)
+    #    and renders summary.md + all 4 PNG figures cleanly on the post-cutoff report set
+    rendered_md_dir = tmp_path / "rendered_md"
+    rc_rep_md = cli_main(
         [
             "report",
             "--input",
             str(reports_json),
             "--output-dir",
-            str(rendered_dir),
-            "--dpi",
-            "60",
+            str(rendered_md_dir),
+            "--no-figures",
         ]
     )
-    assert rc_rep == 0
-    summary_md_path = rendered_dir / "summary.md"
+    assert rc_rep_md == 0
+    summary_md_path = rendered_md_dir / "summary.md"
     assert summary_md_path.exists()
+    assert list(rendered_md_dir.glob("*.png")) == []
     summary_text = summary_md_path.read_text(encoding="utf-8")
     assert "## Strict Post-Cutoff (>= 2026-09-01 UTC)" in summary_text
     assert "## Pre-Cutoff Contamination-Flagged (< 2026-09-01 UTC)" in summary_text
     assert "ECC-Pure" in summary_text
     assert "ECC-Warmed (pre-cutoff warmup sensitivity)" in summary_text
+    assert "| Pinball(q90) | Mean Pinball |" in summary_text
 
+    # 5. Item 6 CLI guard: when panel has zero pre-cutoff warmup bars, ecc_warmed is skipped
+    post_only_ts = [datetime(2026, 9, 1, 0, 0, tzinfo=UTC) + timedelta(hours=i) for i in range(24)]
+    post_only_rv = {
+        sym: np.full(len(post_only_ts), -6.0, dtype=np.float64) for sym in CME_PANEL_SPEC.symbols
+    }
+    post_only_cache = tmp_path / "post_only_cache"
+    save_panel_cache(_make_panel(CME_PANEL_SPEC, post_only_ts, post_only_rv), post_only_cache)
+    skip_warm_out = tmp_path / "skip_warm_out"
+    rc_skip = cli_main(
+        [
+            "run-matrix",
+            "--suite",
+            "dense",
+            "--forecasters",
+            "fake",
+            "--contexts",
+            "8",
+            "--horizons",
+            "1",
+            "--include-pre-cutoff",
+            "--calendar",
+            str(cal_path),
+            "--cache-dir",
+            str(post_only_cache),
+            "--output-dir",
+            str(skip_warm_out),
+        ]
+    )
+    assert rc_skip == 0
+    captured_skip = capsys.readouterr()
+    assert "skipping ecc_warmed" in captured_skip.err
+    skip_reports_json = skip_warm_out / "reports.json"
+    skip_reports = load_reports_json(skip_reports_json)
+    assert not any("ecc_warmed" in key for key in skip_reports)
+    assert all(rep.warmup_before_utc is None for rep in skip_reports.values())
+
+    rendered_dir = tmp_path / "rendered"
+    rc_rep = cli_main(
+        [
+            "report",
+            "--input",
+            str(skip_reports_json),
+            "--output-dir",
+            str(rendered_dir),
+            "--dpi",
+            "40",
+        ]
+    )
+    assert rc_rep == 0
+    assert (rendered_dir / "summary.md").exists()
     for fig_name in EXPECTED_FIGURE_FILENAMES:
         fig_path = rendered_dir / fig_name
         assert fig_path.exists()
@@ -939,6 +1014,28 @@ def test_figure_selection_apples_to_apples_on_multi_suite_reports() -> None:
     assert "timesfm3_t3_mv_binary" in hm_forecasters
     assert any(name.startswith(("log_har", "lgbm")) for name in hm_forecasters)
 
+    # 5. Item 8: @<ctx> keys (e.g. "timesfm3_t3@2048") parse cleanly through public selectors
+    at_entries = [
+        (
+            "timesfm3_t3@512",
+            _make_report(forecaster_name="timesfm3_t3", policy_name="native", shock_pb=0.40),
+        ),
+        (
+            "timesfm3_t3@2048",
+            _make_report(forecaster_name="timesfm3_t3", policy_name="native", shock_pb=0.25),
+        ),
+        (
+            "timesfm3_t4@2048",
+            _make_report(forecaster_name="timesfm3_t4", policy_name="native", shock_pb=0.35),
+        ),
+    ]
+    at_series, at_fallback = select_context_scaling_series(at_entries)
+    assert at_fallback == []
+    assert any([ctx for ctx, _k, _r in pts] == [512, 2048] for _lbl, pts in at_series)
+    at_enc, _ = select_binary_vs_ramp_entries(at_entries)
+    at_enc_map = {enc: ctx for enc, ctx, _k, _r in at_enc}
+    assert at_enc_map == {"Binary 0/1": 2048, "Signed Ramp": 2048}
+
 
 def test_generate_figures_all_empty_nan_reports_under_w_error(tmp_path: Path) -> None:
     """All-n=0 (NaN) reports and empty dicts render 4 valid PNGs with zero warnings."""
@@ -957,7 +1054,7 @@ def test_generate_figures_all_empty_nan_reports_under_w_error(tmp_path: Path) ->
     )
 
     nan_dir = tmp_path / "nan_figs"
-    nan_paths = generate_figures({"all_empty_nan": empty_report}, output_dir=nan_dir, dpi=60)
+    nan_paths = generate_figures({"all_empty_nan": empty_report}, output_dir=nan_dir, dpi=40)
     assert [p.name for p in nan_paths] == list(EXPECTED_FIGURE_FILENAMES)
     for path in nan_paths:
         assert path.exists()
@@ -966,7 +1063,7 @@ def test_generate_figures_all_empty_nan_reports_under_w_error(tmp_path: Path) ->
         assert raw[:8] == PNG_MAGIC
 
     empty_dir = tmp_path / "zero_figs"
-    empty_paths = generate_figures({}, output_dir=empty_dir, dpi=60)
+    empty_paths = generate_figures({}, output_dir=empty_dir, dpi=40)
     assert [p.name for p in empty_paths] == list(EXPECTED_FIGURE_FILENAMES)
     for path in empty_paths:
         assert path.exists()

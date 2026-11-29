@@ -57,7 +57,7 @@ _PRECEDENCE_RANK: Mapping[str, int] = {
     fam: idx for idx, fam in enumerate(EVENT_PRECEDENCE)
 }
 _CTX_RE: re.Pattern[str] = re.compile(
-    r"(?:^|[^a-z0-9])(?:ctx|@)(\d+)(?:$|[^a-z0-9])", re.IGNORECASE
+    r"(?:(?:^|[^a-z0-9])ctx|@)(\d+)(?:$|[^a-z0-9])", re.IGNORECASE
 )
 _TOKEN_SPLIT_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
 _NON_TIMESFM3_BASELINE_PREFIXES: tuple[str, ...] = (
@@ -99,7 +99,7 @@ _ENCODING_PRIORITY: Mapping[str, int] = {
     "Univariate": 3,
 }
 
-# Colorblind-safe Okabe-Ito inspired scientific palette
+# Colorblind-safe Okabe-Ito / Paul Tol scientific palette (8 distinct colors for max_series=8)
 _PALETTE: tuple[str, ...] = (
     "#0072B2",
     "#D55E00",
@@ -108,6 +108,7 @@ _PALETTE: tuple[str, ...] = (
     "#E69F00",
     "#56B4E9",
     "#4D4D4D",
+    "#117733",
 )
 
 _POLICY_STYLE: Mapping[str, tuple[str, str]] = {
@@ -274,12 +275,13 @@ def _render_md_table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> s
 
 def _metrics_row_cells(metrics: RegimeMetrics | None) -> tuple[str, ...]:
     if metrics is None:
-        return ("0", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a")
+        return ("0", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a")
     return (
         str(metrics.n),
         _fmt_pct(metrics.cov_q90),
         _fmt_wilson_ci(metrics.wilson_ci_95),
         _fmt_float(metrics.pinball_q90),
+        _fmt_float(metrics.mean_pinball),
         _fmt_float(metrics.winkler_80),
         _fmt_float(metrics.mae),
         _fmt_float(metrics.width_q90_q50),
@@ -309,6 +311,7 @@ def render_markdown_tables(reports: Mapping[str, EvaluationReport]) -> str:
         "Cov90 (%)",
         "Wilson 95% CI",
         "Pinball(q90)",
+        "Mean Pinball",
         "Winkler 80%",
         "MAE",
         "W(q90-q50)",
@@ -327,6 +330,7 @@ def render_markdown_tables(reports: Mapping[str, EvaluationReport]) -> str:
         "Cov90 (%)",
         "Wilson 95% CI",
         "Pinball(q90)",
+        "Mean Pinball",
         "Winkler 80%",
         "MAE",
         "W(q90-q50)",
@@ -991,7 +995,7 @@ def _plot_context_scaling(
     dpi: int,
 ) -> Path:
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.4 * n_regimes, 7.2), dpi=dpi, layout="constrained")
+    fig = figure_cls(figsize=(6.4 * n_regimes, 7.2), dpi=dpi)
     fig.suptitle("Context-Length Scaling (All Shocks: Pinball q90 & q90 Coverage)", fontsize=12)
 
     if not active_regimes:
@@ -1046,12 +1050,27 @@ def _plot_context_scaling(
                     if m is not None
                 ]
                 color = _PALETTE[idx % len(_PALETTE)]
-                ax_pb.plot(ctxs, pbs, marker="o", linewidth=1.8, color=color, label=label)
+                pol_label = format_policy_label(pts[0][2])
+                linestyle = (
+                    "--"
+                    if pol_label == "ECC-Pure"
+                    else ("-." if pol_label.startswith("ECC") else "-")
+                )
+                ax_pb.plot(
+                    ctxs,
+                    pbs,
+                    marker="o",
+                    linestyle=linestyle,
+                    linewidth=1.8,
+                    color=color,
+                    label=label,
+                )
                 ax_cov.errorbar(
                     ctxs,
                     covs,
                     yerr=[yerr_lo, yerr_hi],
                     marker="o",
+                    linestyle=linestyle,
                     linewidth=1.8,
                     capsize=3.0,
                     color=color,
@@ -1069,7 +1088,7 @@ def _plot_context_scaling(
             ax_cov.set_xlabel("Context Length (Hourly Bars)", fontsize=9)
             ax_cov.set_ylim(0.0, 105.0)
             if ax_pb.get_legend_handles_labels()[0]:
-                ax_pb.legend(fontsize=7, loc="best")
+                ax_pb.legend(fontsize=7, loc="upper right")
         elif fallback_entries:
             capped = fallback_entries[:8]
             labels = [_short_label(k, r) for k, r in capped]
@@ -1103,6 +1122,14 @@ def _plot_context_scaling(
                 transform=ax_cov.transAxes,
             )
 
+    fig.subplots_adjust(
+        left=0.10 if n_regimes == 1 else 0.06,
+        right=0.98,
+        top=0.87,
+        bottom=0.10,
+        hspace=0.38,
+        wspace=0.26,
+    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 
@@ -1116,7 +1143,7 @@ def _plot_binary_vs_ramp(
     dpi: int,
 ) -> Path:
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.4 * n_regimes, 7.0), dpi=dpi, layout="constrained")
+    fig = figure_cls(figsize=(6.4 * n_regimes, 7.0), dpi=dpi)
     fig.suptitle("Covariate Encoding Ablation (HoD-only vs Binary 0/1 vs Signed Ramp)", fontsize=12)
 
     if not active_regimes:
@@ -1241,6 +1268,14 @@ def _plot_binary_vs_ramp(
                 transform=ax_cov.transAxes,
             )
 
+    fig.subplots_adjust(
+        left=0.10 if n_regimes == 1 else 0.06,
+        right=0.98,
+        top=0.87,
+        bottom=0.12,
+        hspace=0.40,
+        wspace=0.26,
+    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 
@@ -1254,7 +1289,7 @@ def _plot_calibration_tradeoff(
     dpi: int,
 ) -> Path:
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.4 * n_regimes, 5.2), dpi=dpi, layout="constrained")
+    fig = figure_cls(figsize=(6.4 * n_regimes, 5.2), dpi=dpi)
     fig.suptitle("Calibration Trade-Off: Shock Coverage vs Calm Interval Width", fontsize=12)
 
     if not active_regimes:
@@ -1334,8 +1369,15 @@ def _plot_calibration_tradeoff(
                 transform=ax.transAxes,
             )
         elif ax.get_legend_handles_labels()[0]:
-            ax.legend(fontsize=7.5, loc="best")
+            ax.legend(fontsize=7.5, loc="lower right")
 
+    fig.subplots_adjust(
+        left=0.10 if n_regimes == 1 else 0.06,
+        right=0.98,
+        top=0.85,
+        bottom=0.14,
+        wspace=0.26,
+    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 
@@ -1351,7 +1393,7 @@ def _plot_negative_control_heatmap(
     from matplotlib import colormaps
 
     n_regimes = max(1, len(active_regimes))
-    fig = figure_cls(figsize=(6.8 * n_regimes, 5.6), dpi=dpi, layout="constrained")
+    fig = figure_cls(figsize=(6.8 * n_regimes, 5.6), dpi=dpi)
     fig.suptitle("Asset-Selective Response: FOMC vs EIA & Negative Controls (Cov90 %)", fontsize=12)
 
     if not active_regimes:
@@ -1475,6 +1517,13 @@ def _plot_negative_control_heatmap(
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         cbar.set_label("q90 Coverage (%)", fontsize=8)
 
+    fig.subplots_adjust(
+        left=0.20 if n_regimes == 1 else 0.12,
+        right=0.94,
+        top=0.86,
+        bottom=0.24,
+        wspace=0.42,
+    )
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
 

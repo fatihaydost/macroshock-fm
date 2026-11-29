@@ -392,7 +392,10 @@ class OnlineCalibrationEngine:
 
         When ``warmup_before_utc`` is provided, bundles with ``origin_ts < warmup_before_utc``
         still participate in the delay queue (warming calibrator state) but are excluded from
-        ``CalibratedRun.bundles``, and retained post-warmup bundles carry ``warmup_used=True``.
+        ``CalibratedRun.bundles``. Retained post-warmup bundles carry ``warmup_used=True`` and
+        ``CalibratedRun.warmup_before_utc`` is preserved ONLY when at least one bundle actually
+        preceded ``warmup_before_utc``; otherwise cold-start runs set ``warmup_used=False`` and
+        ``warmup_before_utc=None``.
         """
         target_kind = forecast_run.spec.target
         if forecast_run.spec.panel_id != panel.spec.panel_id:
@@ -454,6 +457,7 @@ class OnlineCalibrationEngine:
             tuple[datetime, datetime, int, int, datetime, tuple[str, ...], str]
         ] = []
         seq = 0
+        warmup_bundle_count = 0
         output_bundles: list[CalibratedBundle] = []
 
         for bundle in ordered_bundles:
@@ -512,14 +516,20 @@ class OnlineCalibrationEngine:
                 if cal_bundle.warmup_used:
                     cal_bundle = replace(cal_bundle, warmup_used=False)
                 output_bundles.append(cal_bundle)
-            elif origin_utc >= warmup_utc:
-                if not cal_bundle.warmup_used:
-                    cal_bundle = replace(cal_bundle, warmup_used=True)
+            elif origin_utc < warmup_utc:
+                warmup_bundle_count += 1
+            else:
+                used_warmup = warmup_bundle_count > 0
+                if cal_bundle.warmup_used != used_warmup:
+                    cal_bundle = replace(cal_bundle, warmup_used=used_warmup)
                 output_bundles.append(cal_bundle)
 
+        effective_warmup_utc = (
+            warmup_utc if (warmup_utc is not None and warmup_bundle_count > 0) else None
+        )
         return CalibratedRun(
             forecast_run=forecast_run,
             policy_name=active_calibrator.name,
-            warmup_before_utc=warmup_utc,
+            warmup_before_utc=effective_warmup_utc,
             bundles=tuple(output_bundles),
         )

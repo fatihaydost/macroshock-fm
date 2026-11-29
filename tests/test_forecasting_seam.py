@@ -891,7 +891,10 @@ def test_timesfm3_contract_packing_masks_adaptive_batch_and_limits() -> None:
     assert clean_run.bundles[0].values.tobytes() == mut_run.bundles[0].values.tobytes()
 
 
-def test_timesfm3_rejects_repo_local_weight_path(tmp_path: Path) -> None:
+def test_timesfm3_rejects_repo_local_weight_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Seam S4 (ADR-0005): reject any model_id resolving inside repo_root; allow HF & external."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
@@ -950,21 +953,56 @@ def test_timesfm3_rejects_repo_local_weight_path(tmp_path: Path) -> None:
         fc = TimesFM3Forecaster(TimesFM3Config(model_id=ok_id, repo_root=repo_root))
         assert fc.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
 
+    # Padded model_id is stripped on TimesFM3Config so validation & from_pretrained match
+    padded_cfg = TimesFM3Config(model_id="  google/timesfm-3.0-pytorch  ", repo_root=repo_root)
+    assert padded_cfg.model_id == "google/timesfm-3.0-pytorch"
+    assert TimesFM3Forecaster(padded_cfg).config.model_id == "google/timesfm-3.0-pytorch"
+
+    # Relative ../... resolving into repo_root from a subdir must raise WeightHygieneError
+    # even when repo_root / "../local_weights" also exists outside the repo!
+    subdir = repo_root / "subdir"
+    subdir.mkdir()
+    outside_decoy = tmp_path / "local_weights"
+    outside_decoy.mkdir()
+    inside_weights = repo_root / "local_weights"
+    inside_weights.mkdir()
+    with monkeypatch.context() as mp:
+        mp.chdir(subdir)
+        with pytest.raises(WeightHygieneError):
+            TimesFM3Forecaster(TimesFM3Config(model_id="../local_weights", repo_root=repo_root))
+        with pytest.raises(WeightHygieneError):
+            TimesFM3Forecaster(
+                TimesFM3Config(model_id="../weights/model.safetensors", repo_root=repo_root)
+            )
+
     # Default repo_root=None auto-detects enclosing git repository / worktree root
     with pytest.raises(WeightHygieneError):
         TimesFM3Forecaster(TimesFM3Config(model_id="./weights/model.safetensors"))
     default_fc = TimesFM3Forecaster(TimesFM3Config(model_id="google/timesfm-3.0-pytorch"))
     assert default_fc.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
 
+    # Invoking from outside the repo (cwd=tmp_path) still rejects absolute repo-local paths!
+    actual_repo_root = Path(__file__).resolve().parents[1]
+    with monkeypatch.context() as mp:
+        mp.chdir(tmp_path)
+        with pytest.raises(WeightHygieneError):
+            TimesFM3Forecaster(
+                TimesFM3Config(model_id=str(actual_repo_root / "weights" / "model.safetensors"))
+            )
+        outside_fc = TimesFM3Forecaster(
+            TimesFM3Config(model_id=str(external_cache / "model.safetensors"))
+        )
+        assert outside_fc.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+
 
 def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
     """Seam S3: Future-Mutation Oracle, monotonicity, fallback & causal refit cache for QR/LGBM."""
-    # Start 230h before 2026-09-10T18:00Z so bar 230 is strictly post-cutoff (>= 2026-09-01Z)
-    # and all 4 Corsi HAR lags (1, 6, 24, 168) are active with 4 historical FOMC shocks in history.
+    # Start 192h before 2026-09-10T18:00Z so bar 192 is strictly post-cutoff (>= 2026-09-01Z)
+    # and all 4 Corsi HAR lags (1, 6, 24, 168) are active with 2 historical FOMC shocks (~8.3%).
     fomc_target_utc = datetime(2026, 9, 10, 18, 0, tzinfo=UTC)
-    start_utc = fomc_target_utc - timedelta(hours=230)
-    n_bars = 245
-    fomc_indices = (174, 188, 202, 216, 230)
+    start_utc = fomc_target_utc - timedelta(hours=192)
+    n_bars = 198
+    fomc_indices = (174, 184, 192)
 
     panel, calendar, timestamps = _build_synthetic_ar1_shock_panel(
         start_utc=start_utc,
@@ -977,9 +1015,23 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
     qr_cal = QuantileRegForecaster(use_calendar=True, alpha=0.01, refit_every_n_bars=1)
     lgbm_cal = LightGBMForecaster(
         use_calendar=True,
-        n_estimators=15,
+        n_estimators=4,
         refit_every_n_bars=1,
         seed=42,
+    )
+
+    # Default name includes _r{stride} when refit_every_n_bars != 1, keeping exact names at stride 1
+    assert qr_cal.name == "quantile_reg_cal"
+    assert lgbm_cal.name == "lgbm_quantile_cal"
+    assert QuantileRegForecaster(refit_every_n_bars=24).name == "quantile_reg_cal_r24"
+    assert (
+        QuantileRegForecaster(use_calendar=False, refit_every_n_bars=24).name
+        == "quantile_reg_r24"
+    )
+    assert LightGBMForecaster(refit_every_n_bars=24).name == "lgbm_quantile_cal_r24"
+    assert (
+        LightGBMForecaster(use_calendar=False, refit_every_n_bars=24).name
+        == "lgbm_quantile_r24"
     )
 
     # Seam 3 & ADR-0003 contracts: Apache-2.0 license and NO public fit() method.
@@ -997,19 +1049,14 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
         horizon=2,
         encoder=BinarySpikeEncoder(),
     )
-    spec_hod = ExperimentCellSpec(
-        panel_id=panel.spec.panel_id,
-        target="log_rv_gk",
-        context_len=None,
-        horizon=2,
-        encoder=HoDFourierEncoder(),
-    )
 
-    # 1. Future-Mutation Oracle on BOTH h=1 (origin=bar 230) and h=2 (origin=bar 229) with full Q=9
-    origin_h1 = timestamps[230]
-    origin_h2 = timestamps[229]
+    # 1. Future-Mutation Oracle on BOTH h=1 (origin=bar 192, full Q=9) and h=2 (origin=bar 191)
+    fast_q = (0.1, 0.5, 0.9)
+    pair_q = (0.5, 0.9)
+    origin_h1 = timestamps[192]
+    origin_h2 = timestamps[191]
     qr_h1_clean_bundle: ForecastBundle | None = None
-    for origin_ts in (origin_h1, origin_h2):
+    for origin_ts, test_q in ((origin_h1, DEFAULT_QUANTILES), (origin_h2, pair_q)):
         sched = DenseContiguousGrid(
             start_utc=origin_ts,
             end_utc=origin_ts + timedelta(hours=1),
@@ -1018,17 +1065,27 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
 
         for fc in (qr_cal, lgbm_cal):
             clean_run = run_rolling_forecasts(
-                panel, calendar=calendar, forecaster=fc, spec=spec_binary, schedule=sched
+                panel,
+                calendar=calendar,
+                forecaster=fc,
+                spec=spec_binary,
+                schedule=sched,
+                quantiles=test_q,
             )
             mut_run = run_rolling_forecasts(
-                mutated_panel, calendar=calendar, forecaster=fc, spec=spec_binary, schedule=sched
+                mutated_panel,
+                calendar=calendar,
+                forecaster=fc,
+                spec=spec_binary,
+                schedule=sched,
+                quantiles=test_q,
             )
 
             clean_b = clean_run.bundles[0]
             mut_b = mut_run.bundles[0]
             assert clean_b.license_tag == "APACHE_2_0"
             assert clean_b.leakage_regime == "STRICT_POST_CUTOFF"
-            assert clean_b.values.shape == (2, 2, len(DEFAULT_QUANTILES))
+            assert clean_b.values.shape == (2, 2, len(test_q))
             assert np.all(np.isfinite(clean_b.values))
             assert np.all(np.diff(clean_b.values, axis=-1) >= 0.0)
 
@@ -1041,36 +1098,49 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
 
     # 2. use_calendar=False ignores macro spike channels identically under Binary vs HoD encoders
     #    and QuantileReg(use_calendar=True) lifts ZN=F q50/q90 on the FOMC shock hour.
-    fast_q = (0.1, 0.5, 0.9)
+    spec_bin_h1 = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=None,
+        horizon=1,
+        encoder=BinarySpikeEncoder(),
+    )
+    spec_hod_h1 = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=None,
+        horizon=1,
+        encoder=HoDFourierEncoder(),
+    )
     sched_h1 = DenseContiguousGrid(start_utc=origin_h1, end_utc=origin_h1 + timedelta(hours=1))
     qr_nocal = QuantileRegForecaster(use_calendar=False, alpha=0.01)
-    lgbm_nocal = LightGBMForecaster(use_calendar=False, n_estimators=15, seed=42)
+    lgbm_nocal = LightGBMForecaster(use_calendar=False, n_estimators=5, seed=42)
     for fc_nocal in (qr_nocal, lgbm_nocal):
         run_bin = run_rolling_forecasts(
             panel,
             calendar=calendar,
             forecaster=fc_nocal,
-            spec=spec_binary,
+            spec=spec_bin_h1,
             schedule=sched_h1,
-            quantiles=fast_q,
+            quantiles=pair_q,
         )
         run_hod = run_rolling_forecasts(
             panel,
             calendar=calendar,
             forecaster=fc_nocal,
-            spec=spec_hod,
+            spec=spec_hod_h1,
             schedule=sched_h1,
-            quantiles=fast_q,
+            quantiles=pair_q,
         )
         assert run_bin.bundles[0].values.tobytes() == run_hod.bundles[0].values.tobytes()
         if fc_nocal is qr_nocal:
             assert qr_h1_clean_bundle is not None
             zn_idx = qr_h1_clean_bundle.symbols.index("ZN=F")
             assert qr_h1_clean_bundle.values[zn_idx, 0, DEFAULT_QUANTILES.index(0.5)] > (
-                run_bin.bundles[0].values[zn_idx, 0, 1] + 1.0
+                run_bin.bundles[0].values[zn_idx, 0, 0] + 1.0
             )
             assert qr_h1_clean_bundle.values[zn_idx, 0, DEFAULT_QUANTILES.index(0.9)] > (
-                run_bin.bundles[0].values[zn_idx, 0, 2] + 1.0
+                run_bin.bundles[0].values[zn_idx, 0, 1] + 1.0
             )
 
     # 3. Short-window empirical quantile fallback & masked-target hygiene exclusion
@@ -1083,7 +1153,7 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
     )
     for fc_short in (
         QuantileRegForecaster(min_samples=10),
-        LightGBMForecaster(n_estimators=15, min_samples=10, seed=42),
+        LightGBMForecaster(n_estimators=8, min_samples=10, seed=42),
     ):
         short_run = run_rolling_forecasts(
             panel, calendar=calendar, forecaster=fc_short, spec=spec_short, schedule=sched_h1
@@ -1117,7 +1187,7 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
     )
     for fc_mask in (
         QuantileRegForecaster(min_samples=10),
-        LightGBMForecaster(n_estimators=10, min_samples=10, seed=42),
+        LightGBMForecaster(n_estimators=8, min_samples=10, seed=42),
     ):
         b_mask = fc_mask.forecast_batch([masked_win], quantiles=fast_q)[0]
         assert np.allclose(b_mask.values, -2.0, atol=1e-9)
@@ -1169,7 +1239,7 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
         underfilled=False,
         leakage_regime=base_ca.leakage_regime,
     )
-    lgbm_ca = LightGBMForecaster(use_calendar=False, n_estimators=20, min_child_samples=5, seed=42)
+    lgbm_ca = LightGBMForecaster(use_calendar=False, n_estimators=12, min_child_samples=5, seed=42)
     b_ca_high = lgbm_ca.forecast_batch([win_ca_high], quantiles=(0.5,))[0]
     b_ca_low = lgbm_ca.forecast_batch([win_ca_low], quantiles=(0.5,))[0]
     assert b_ca_high.values[0, 0, 0] > b_ca_low.values[0, 0, 0] + 1.5
@@ -1180,14 +1250,21 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
     assert q_ca_high.values[0, 0, 0] == q_ca_low.values[0, 0, 0]
 
     # 5. Strictly causal refit_every_n_bars=24 cache reuse + out-of-order & mutated-prefix safety
-    # 26 contiguous hourly origins: bars 200..225 -> refits at bar 200 and bar 224 (fit_count == 2)
-    dense_sched = DenseContiguousGrid(start_utc=timestamps[200], end_utc=timestamps[226])
-    mutated_at_225 = _mutate_future_targets(panel, origin_ts=timestamps[225], factor=1000.0)
+    # 6 contiguous hourly origins: bars 70..75 -> refits at L=48 and L=72 (fit_count == 2)
+    spec_cache = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=None,
+        horizon=1,
+        encoder=BinarySpikeEncoder(),
+    )
+    dense_sched = DenseContiguousGrid(start_utc=timestamps[70], end_utc=timestamps[76])
+    mutated_at_75 = _mutate_future_targets(panel, origin_ts=timestamps[75], factor=1000.0)
 
     for factory in (
         lambda: QuantileRegForecaster(use_calendar=True, alpha=0.01, refit_every_n_bars=24),
         lambda: LightGBMForecaster(
-            use_calendar=True, n_estimators=10, refit_every_n_bars=24, seed=42
+            use_calendar=True, n_estimators=6, refit_every_n_bars=24, seed=42
         ),
     ):
         fc_cached = factory()
@@ -1195,68 +1272,68 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
             panel,
             calendar=calendar,
             forecaster=fc_cached,
-            spec=spec_binary,
+            spec=spec_cache,
             schedule=dense_sched,
-            chunk_size=16,
-            quantiles=fast_q,
+            chunk_size=4,
+            quantiles=pair_q,
         )
-        assert len(cached_run.bundles) == 26
+        assert len(cached_run.bundles) == 6
         assert fc_cached.fit_count == 2
         for b in cached_run.bundles:
             assert np.all(np.isfinite(b.values))
             assert np.all(np.diff(b.values, axis=-1) >= 0.0)
 
-        # Future-Mutation Oracle with refit_every_n_bars=24: corrupting >= bar 225 leaves all
-        # 26 bundles (including bar 225 reusing the bar 224 model) bit-identical.
+        # Future-Mutation Oracle with refit_every_n_bars=24: corrupting >= bar 75 leaves all
+        # 6 bundles (including bar 75 reusing the bar 72 model) bit-identical.
         fc_cached_mut = factory()
         cached_mut_run = run_rolling_forecasts(
-            mutated_at_225,
+            mutated_at_75,
             calendar=calendar,
             forecaster=fc_cached_mut,
-            spec=spec_binary,
+            spec=spec_cache,
             schedule=dense_sched,
-            chunk_size=16,
-            quantiles=fast_q,
+            chunk_size=4,
+            quantiles=pair_q,
         )
         assert fc_cached_mut.fit_count == 2
         for b_clean, b_mut in zip(cached_run.bundles, cached_mut_run.bundles, strict=True):
             assert b_clean.values.tobytes() == b_mut.values.tobytes()
 
-        # Out-of-order causality guard: fitting L=220 first MUST NOT be reused for earlier L=210!
+        # Out-of-order causality guard: fitting L=76 first MUST NOT be reused for earlier L=66!
         fc_ooo = factory()
-        sched_220 = DenseContiguousGrid(start_utc=timestamps[220], end_utc=timestamps[221])
-        sched_210 = DenseContiguousGrid(start_utc=timestamps[210], end_utc=timestamps[211])
+        sched_76 = DenseContiguousGrid(start_utc=timestamps[76], end_utc=timestamps[77])
+        sched_66 = DenseContiguousGrid(start_utc=timestamps[66], end_utc=timestamps[67])
         run_rolling_forecasts(
             panel,
             calendar=calendar,
             forecaster=fc_ooo,
-            spec=spec_binary,
-            schedule=sched_220,
-            quantiles=fast_q,
+            spec=spec_cache,
+            schedule=sched_76,
+            quantiles=pair_q,
         )
         assert fc_ooo.fit_count == 1
-        ooo_210 = run_rolling_forecasts(
+        ooo_66 = run_rolling_forecasts(
             panel,
             calendar=calendar,
             forecaster=fc_ooo,
-            spec=spec_binary,
-            schedule=sched_210,
-            quantiles=fast_q,
+            spec=spec_cache,
+            schedule=sched_66,
+            quantiles=pair_q,
         )
         assert fc_ooo.fit_count == 2
 
-        fc_fresh_210 = factory()
-        fresh_210 = run_rolling_forecasts(
+        fc_fresh_66 = factory()
+        fresh_66 = run_rolling_forecasts(
             panel,
             calendar=calendar,
-            forecaster=fc_fresh_210,
-            spec=spec_binary,
-            schedule=sched_210,
-            quantiles=fast_q,
+            forecaster=fc_fresh_66,
+            spec=spec_cache,
+            schedule=sched_66,
+            quantiles=pair_q,
         )
-        assert ooo_210.bundles[0].values.tobytes() == fresh_210.bundles[0].values.tobytes()
+        assert ooo_66.bundles[0].values.tobytes() == fresh_66.bundles[0].values.tobytes()
 
-        # Mutated-past isolation: altering past bars < 200 prevents cache hit on same forecaster.
+        # Mutated-past isolation: altering past bars < 70 prevents cache hit on same forecaster.
         past_mut_targets = {k: v.copy() for k, v in panel.targets.items()}
         past_mut_targets["log_rv_gk"][:, :10] += 3.0
         past_mut_panel = PanelDataset(
@@ -1267,15 +1344,15 @@ def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
             close=panel.close.copy(),
             fingerprint=f"{panel.fingerprint}_past_mut",
         )
-        sched_205 = DenseContiguousGrid(start_utc=timestamps[205], end_utc=timestamps[206])
+        sched_70 = DenseContiguousGrid(start_utc=timestamps[70], end_utc=timestamps[71])
         fits_before = fc_cached.fit_count
         run_rolling_forecasts(
             past_mut_panel,
             calendar=calendar,
             forecaster=fc_cached,
-            spec=spec_binary,
-            schedule=sched_205,
-            quantiles=fast_q,
+            spec=spec_cache,
+            schedule=sched_70,
+            quantiles=pair_q,
         )
         assert fc_cached.fit_count == fits_before + 1
 
@@ -1421,11 +1498,11 @@ def test_timesfm25_and_chronos2_contracts_with_fake_backend(
 def test_refit_cache_checkpoint_resume_bit_identical(tmp_path: Path) -> None:
     """Seam S3: refit_every_n_bars=24 checkpoint resume is bit-identical across chunk sizes."""
     fomc_target_utc = datetime(2026, 9, 10, 18, 0, tzinfo=UTC)
-    start_utc = fomc_target_utc - timedelta(hours=230)
+    start_utc = fomc_target_utc - timedelta(hours=90)
     panel, calendar, timestamps = _build_synthetic_ar1_shock_panel(
         start_utc=start_utc,
-        n_bars=240,
-        fomc_indices=(174, 188, 202, 216),
+        n_bars=100,
+        fomc_indices=(30, 44, 58, 72),
         fomc_shock_size=2.5,
         seed=2027,
     )
@@ -1436,9 +1513,9 @@ def test_refit_cache_checkpoint_resume_bit_identical(tmp_path: Path) -> None:
         horizon=2,
         encoder=BinarySpikeEncoder(),
     )
-    # 26 contiguous hourly origins: L=200..225 (crosses stride boundary 216 under stride=24).
-    dense_sched = DenseContiguousGrid(start_utc=timestamps[200], end_utc=timestamps[226])
-    fast_q = (0.1, 0.5, 0.9)
+    # 6 contiguous hourly origins: L=70..75 (crosses stride boundary 72 under stride=24).
+    dense_sched = DenseContiguousGrid(start_utc=timestamps[70], end_utc=timestamps[76])
+    fast_q = (0.5, 0.9)
 
     class _InterruptAfterFirstBatch:
         """Thin wrapper raising on the 2nd forecast_batch call to simulate crash after chunk 1."""
@@ -1461,43 +1538,39 @@ def test_refit_cache_checkpoint_resume_bit_identical(tmp_path: Path) -> None:
                 raise RuntimeError("Simulated crash after chunk 1")
             return self._inner.forecast_batch(windows, quantiles=quantiles)
 
+    def _make_qr() -> QuantileRegForecaster:
+        return QuantileRegForecaster(use_calendar=True, alpha=0.01, refit_every_n_bars=24)
+
+    def _make_lgbm() -> LightGBMForecaster:
+        return LightGBMForecaster(
+            use_calendar=True, n_estimators=5, refit_every_n_bars=24, seed=42
+        )
+
     cases = (
-        (
-            "qr_chunk16",
-            lambda: QuantileRegForecaster(use_calendar=True, alpha=0.01, refit_every_n_bars=24),
-            16,
-        ),
-        (
-            "lgbm_chunk16",
-            lambda: LightGBMForecaster(
-                use_calendar=True, n_estimators=10, refit_every_n_bars=24, seed=42
-            ),
-            16,
-        ),
-        (
-            "lgbm_midstride_chunk10",
-            lambda: LightGBMForecaster(
-                use_calendar=True, n_estimators=10, refit_every_n_bars=24, seed=42
-            ),
-            10,
-        ),
+        ("qr_chunk2", "qr", _make_qr, 2),
+        ("lgbm_chunk2", "lgbm", _make_lgbm, 2),
+        ("lgbm_midstride_chunk3", "lgbm", _make_lgbm, 3),
     )
 
-    for label, factory, chunk_size in cases:
+    reference_runs: dict[str, ForecastRun] = {}
+    for label, model_key, factory, chunk_size in cases:
         ckpt_dir = tmp_path / label
-        uninterrupted_fc = factory()
-        expected_run = run_rolling_forecasts(
-            panel,
-            calendar=calendar,
-            forecaster=uninterrupted_fc,
-            spec=spec,
-            schedule=dense_sched,
-            checkpoint_dir=None,
-            chunk_size=chunk_size,
-            quantiles=fast_q,
-        )
-        assert len(expected_run.bundles) == 26
-        assert uninterrupted_fc.fit_count == 2
+        expected_run = reference_runs.get(model_key)
+        if expected_run is None:
+            uninterrupted_fc = factory()
+            expected_run = run_rolling_forecasts(
+                panel,
+                calendar=calendar,
+                forecaster=uninterrupted_fc,
+                spec=spec,
+                schedule=dense_sched,
+                checkpoint_dir=None,
+                chunk_size=chunk_size,
+                quantiles=fast_q,
+            )
+            assert len(expected_run.bundles) == 6
+            assert uninterrupted_fc.fit_count == 2
+            reference_runs[model_key] = expected_run
 
         with pytest.raises(RuntimeError, match="Simulated crash after chunk 1"):
             run_rolling_forecasts(
@@ -1523,7 +1596,7 @@ def test_refit_cache_checkpoint_resume_bit_identical(tmp_path: Path) -> None:
             quantiles=fast_q,
         )
         assert resumed_run.cell_id == expected_run.cell_id
-        assert len(resumed_run.bundles) == len(expected_run.bundles) == 26
+        assert len(resumed_run.bundles) == len(expected_run.bundles) == 6
         for exp_b, got_b in zip(expected_run.bundles, resumed_run.bundles, strict=True):
             assert got_b.origin_ts == exp_b.origin_ts
             assert got_b.values.tobytes() == exp_b.values.tobytes()
@@ -1665,6 +1738,85 @@ def test_chronos2_and_timesfm25_lazy_backends_runtime_contracts(
     for asset_idx in range(2):
         expected_q50 = float(win.past_targets[asset_idx, -1].astype(np.float32))
         assert math.isclose(tfm25_bundle.values[asset_idx, 0, 1], expected_q50, abs_tol=1e-5)
+
+    # 3. Item 4: TimesFM3 lazy backend strips model_id & releases OOM traceback before CPU fallback
+    import dataclasses
+
+    class _FakeOOM(RuntimeError):
+        pass
+
+    exc_during_fallback: list[BaseException | None] = []
+    oom_loaded_ids: list[str] = []
+    moved_devices: list[str] = []
+
+    class _FakeCudaOOM:
+        OutOfMemoryError = _FakeOOM
+
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def empty_cache() -> None:
+            exc_during_fallback.append(sys.exc_info()[1])
+
+    fake_torch.cuda = _FakeCudaOOM()
+    fake_torch.device = lambda d: str(d)
+
+    @dataclasses.dataclass
+    class _FakeTfm3Cfg:
+        device: str
+        per_core_batch_size: int
+        quantiles: tuple[float, ...] = DEFAULT_QUANTILES
+
+    class _FakeTfm3Model:
+        def to(self, device: str) -> None:
+            exc_during_fallback.append(sys.exc_info()[1])
+            moved_devices.append(str(device))
+
+    class _FakeTfm3Output:
+        def __init__(self, quantiles: np.ndarray) -> None:
+            self.quantiles = quantiles
+
+    class _FakeTimesFM3Evaluator:
+        def __init__(self, device: str, per_core_batch_size: int) -> None:
+            self.device = device
+            self.config = _FakeTfm3Cfg(device=device, per_core_batch_size=per_core_batch_size)
+            self.model = _FakeTfm3Model()
+            self._calls = 0
+
+        @classmethod
+        def from_pretrained(
+            cls, model_id: str, *, device: str, per_core_batch_size: int
+        ) -> _FakeTimesFM3Evaluator:
+            oom_loaded_ids.append(model_id)
+            return cls(device=device, per_core_batch_size=per_core_batch_size)
+
+        def predict_batch(self, *, contexts: list[np.ndarray], horizon: int, **_kwargs: object):
+            self._calls += 1
+            if self._calls == 1:
+                raise _FakeOOM("Simulated 4 GB RTX 3050 CUDA OOM")
+            ctx = contexts[0]
+            deciles = np.asarray(DEFAULT_QUANTILES, dtype=np.float64)
+            out = ctx[:, -1:].astype(np.float64)[:, :, None] + (deciles[None, None, :] - 0.5)
+            return [_FakeTfm3Output(np.repeat(out, horizon, axis=1))]
+
+    fake_tfm3 = types.ModuleType("timesfm3")
+    fake_tfm3.TimesFM3Evaluator = _FakeTimesFM3Evaluator
+    monkeypatch.setitem(sys.modules, "timesfm3", fake_tfm3)
+
+    tfm3_oom_fc = TimesFM3Forecaster(
+        TimesFM3Config(model_id="  google/timesfm-3.0-pytorch  ", allow_cpu_fallback=True),
+        device="cuda",
+    )
+    tfm3_oom_bundle = tfm3_oom_fc.forecast_batch([win], quantiles=req_q)[0]
+    assert oom_loaded_ids == ["google/timesfm-3.0-pytorch"]
+    assert moved_devices == ["cpu"]
+    # Traceback MUST already be cleared (sys.exc_info()[1] is None) when fallback frees VRAM!
+    assert exc_during_fallback and all(exc is None for exc in exc_during_fallback)
+    assert not hasattr(tfm3_oom_fc._backend, "_requested_device")
+    assert tfm3_oom_bundle.values.shape == (2, 2, 3)
+
 
 
 

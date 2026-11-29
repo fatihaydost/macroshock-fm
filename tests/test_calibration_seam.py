@@ -1596,3 +1596,239 @@ def test_vcpi_cold_start_median_hit_no_explosion_h1_and_h2() -> None:
                 )
 
 
+def test_ecc_other_macro_folding_all_macro_guard_and_per_family_eval() -> None:
+    """Items 2: PCE/ECB fold into shared OTHER_MACRO, EIA stays excluded, ALL_MACRO rejected."""
+    # Timeline (20 hourly bars, all strictly post-cutoff):
+    # - Bars 0..2: 3 PCE shocks (+2.00 above q90=-5.0 -> y=-3.00)
+    # - Bars 3..4: 2 ECB shocks (+2.00 -> y=-3.00)  => OTHER_MACRO now has 5 samples (min_bucket=5)
+    # - Bars 5..9: 5 FOMC shocks (+5.00 -> y=0.00)  => ALL_MACRO has [2,2,2,2,2,5,5,5,5,5] (q90=5.0)
+    # - Bars 10..12: 3 EIA_OIL & 2 EIA_GAS shocks (+9.00 -> y=+4.00) => MUST NOT enter OTHER/ALL
+    # - Bar 14: PCE probe -> OTHER_MACRO has n=5 >= 5, so shift is EXACT +2.00 (NOT shrunk to 5.0!)
+    # - Bar 15: ECB probe -> shares OTHER_MACRO -> shift is EXACT +2.00!
+    # - Bar 16: unseen NFP probe -> shrinks to ALL_MACRO (+5.00, NOT EIA's +9.00!)
+    start = datetime(2026, 9, 21, 0, 0, tzinfo=UTC)
+    n_bars = 18
+    timestamps = [start + timedelta(hours=i) for i in range(n_bars)]
+
+    pce_indices = (0, 1, 2, 14)
+    ecb_indices = (3, 4, 15)
+    fomc_indices = (5, 6, 7, 8, 9)
+    eia_oil_indices = (10, 11)
+    eia_gas_indices = (12, 13)
+    nfp_probe_idx = 16
+
+    y_vals = np.full(n_bars, -5.0, dtype=np.float64)
+    for idx in (*pce_indices, *ecb_indices):
+        y_vals[idx] = -3.0  # +2.00 residual
+    for idx in fomc_indices:
+        y_vals[idx] = 0.0  # +5.00 residual
+    for idx in (*eia_oil_indices, *eia_gas_indices):
+        y_vals[idx] = 4.0  # +9.00 residual (energy negative-control exclusion check)
+    y_vals[nfp_probe_idx] = -2.0
+
+    panel = _make_panel(
+        panel_id="cme_other_macro_fold",
+        symbols=("ZN=F",),
+        timestamps=timestamps,
+        log_rv_by_symbol={"ZN=F": y_vals},
+    )
+
+    events: list[MacroEvent] = []
+    for fam, indices in (
+        ("PCE", pce_indices),
+        ("ECB", ecb_indices),
+        ("FOMC", fomc_indices),
+        ("EIA_OIL", eia_oil_indices),
+        ("EIA_GAS", eia_gas_indices),
+        ("NFP", (nfp_probe_idx,)),
+    ):
+        for k, idx in enumerate(indices):
+            ts = timestamps[idx]
+            events.append(
+                MacroEvent(
+                    event_id=f"{fam.lower()}_{k}",
+                    event_family=fam,
+                    scheduled_utc=ts + timedelta(minutes=30),
+                    shock_hour=ts,
+                    known_before_utc=ts - timedelta(days=30),
+                    source_ref="test_cal",
+                )
+            )
+    calendar = MacroCalendar(events=tuple(events), schema_version="1.0")
+
+    raw_vals = _linear_deciles(-7.0, -5.0)[np.newaxis, np.newaxis, :]
+    bundles = [
+        _make_bundle(
+            panel_id=panel.spec.panel_id,
+            origin_ts=ts,
+            symbols=("ZN=F",),
+            values=raw_vals,
+        )
+        for ts in timestamps
+    ]
+    run = _make_forecast_run(panel=panel, bundles=bundles, horizon=1)
+    cal_run = OnlineCalibrationEngine.run(
+        run,
+        panel=panel,
+        calendar=calendar,
+        calibrator=ECCCalibrator(alpha=0.10, min_bucket_samples=5, shrinkage_k=3.0, two_sided=True),
+    )
+
+    # PCE and ECB folded into shared OTHER_MACRO (n=5 >= min_bucket_samples) -> exact +2.00 shift
+    assert math.isclose(float(cal_run.bundles[14].calibrated_values[0, 0, -1]), -3.0, abs_tol=1e-9)
+    assert math.isclose(float(cal_run.bundles[15].calibrated_values[0, 0, -1]), -3.0, abs_tol=1e-9)
+    # Unseen NFP uses ALL_MACRO (+5.00), completely unaffected by EIA_OIL/EIA_GAS (+9.00)!
+    assert math.isclose(
+        float(cal_run.bundles[nfp_probe_idx].calibrated_values[0, 0, -1]),
+        0.0,
+        abs_tol=1e-9,
+    )
+
+    # Verify PCE/ECB alone ALSO feed ALL_MACRO for an unseen macro family (before any FOMC)
+    ecc_direct = ECCCalibrator(alpha=0.10, min_bucket_samples=5, shrinkage_k=3.0, two_sided=False)
+    for step_i, fam in enumerate(("PCE", "ECB")):
+        ts = start + timedelta(hours=step_i)
+        b = _make_bundle(panel_id="direct_fold", origin_ts=ts, symbols=("ZN=F",), values=raw_vals)
+        ecc_direct.calibrate(b, horizon_regimes=(fam,))
+        ecc_direct.observe(
+            SettledOutcome(
+                origin_ts=ts,
+                target_hour=ts,
+                horizon_step=1,
+                symbols=("ZN=F",),
+                realized=np.array([-3.0], dtype=np.float64),  # +2.00 residual
+                hygiene_ok=np.array([True], dtype=bool),
+                regime_bucket=fam,
+            )
+        )
+    ts_nfp = start + timedelta(hours=2)
+    b_nfp = _make_bundle(
+        panel_id="direct_fold", origin_ts=ts_nfp, symbols=("ZN=F",), values=raw_vals
+    )
+    cal_nfp = ecc_direct.calibrate(b_nfp, horizon_regimes=("NFP",))
+    # Unseen NFP shrinks toward ALL_MACRO containing PCE + ECB (+2.00 -> -3.00)
+    assert math.isclose(float(cal_nfp.calibrated_values[0, 0, -1]), -3.0, abs_tol=1e-9)
+
+    # Direct observe() with reserved regime_bucket="ALL_MACRO" MUST raise ValueError
+    with pytest.raises(ValueError, match="ALL_MACRO"):
+        ecc_direct.observe(
+            SettledOutcome(
+                origin_ts=ts_nfp,
+                target_hour=ts_nfp,
+                horizon_step=1,
+                symbols=("ZN=F",),
+                realized=np.array([-1.0], dtype=np.float64),
+                hygiene_ok=np.array([True], dtype=bool),
+                regime_bucket="ALL_MACRO",
+            )
+        )
+
+    # evaluate().by_regime MUST still report PCE and ECB individually!
+    report = evaluate(cal_run, panel=panel, calendar=calendar, horizon_step=1)
+    assert "PCE" in report.by_regime
+    assert "ECB" in report.by_regime
+    assert report.by_regime["PCE"].n == len(pce_indices)
+    assert report.by_regime["ECB"].n == len(ecb_indices)
+    assert report.by_regime["EIA_OIL"].n == len(eia_oil_indices)
+    assert report.by_regime["EIA_GAS"].n == len(eia_gas_indices)
+
+
+def test_calibrators_atomic_pending_updates_and_zero_warmup_guard() -> None:
+    """Items 5 & 6: atomic _pending on exceptions across ECC/ACI/VCPI & zero-warmup guard."""
+    t0 = datetime(2026, 9, 25, 0, 0, tzinfo=UTC)
+    raw_2h = np.broadcast_to(_linear_deciles(-7.0, -5.0), (1, 2, 9)).copy()
+    b_2h = _make_bundle(panel_id="atomic", origin_ts=t0, symbols=("ZN=F",), values=raw_2h)
+
+    for cal in (
+        ECCCalibrator(alpha=0.10, two_sided=True),
+        ACICalibrator(alpha=0.10, gamma=0.05, two_sided=True),
+        VCPICalibrator(alpha=0.10, ewma_lambda=0.94, two_sided=True),
+    ):
+        # 1. Failed calibrate() on horizon 2 must NOT leak horizon 1 into _pending
+        with pytest.raises(ValueError, match="horizon_regimes"):
+            cal.calibrate(b_2h, horizon_regimes=("CALM", ""))
+        with pytest.raises(KeyError):
+            cal.observe(
+                SettledOutcome(
+                    origin_ts=t0,
+                    target_hour=t0,
+                    horizon_step=1,
+                    symbols=("ZN=F",),
+                    realized=np.array([-4.0], dtype=np.float64),
+                    hygiene_ok=np.array([True], dtype=bool),
+                    regime_bucket="CALM",
+                )
+            )
+
+        # 2. Failed observe() with mismatched symbols must NOT drop pending or corrupt state
+        cal.calibrate(b_2h, horizon_regimes=("CALM", "CALM"))
+        with pytest.raises(ValueError, match="symbols"):
+            cal.observe(
+                SettledOutcome(
+                    origin_ts=t0,
+                    target_hour=t0,
+                    horizon_step=1,
+                    symbols=("CL=F",),  # mismatched symbol!
+                    realized=np.array([-1.0], dtype=np.float64),
+                    hygiene_ok=np.array([True], dtype=bool),
+                    regime_bucket="CALM",
+                )
+            )
+        # Subsequent valid observe() for the exact same pending entry MUST still succeed!
+        cal.observe(
+            SettledOutcome(
+                origin_ts=t0,
+                target_hour=t0,
+                horizon_step=1,
+                symbols=("ZN=F",),
+                realized=np.array([-4.0], dtype=np.float64),  # +1.0 upper residual
+                hygiene_ok=np.array([True], dtype=bool),
+                regime_bucket="CALM",
+            )
+        )
+        # Verify the valid observation took effect on the next calibration
+        b_next = _make_bundle(
+            panel_id="atomic",
+            origin_ts=t0 + timedelta(hours=1),
+            symbols=("ZN=F",),
+            values=raw_2h,
+        )
+        cb_next = cal.calibrate(b_next, horizon_regimes=("CALM", "CALM"))
+        assert float(cb_next.calibrated_values[0, 0, -1]) > -5.0
+
+    # 3. Zero-warmup guard: passing warmup_before_utc with zero bundles < cutoff yields
+    #    warmup_used=False and CalibratedRun.warmup_before_utc=None!
+    post_ts = [datetime(2026, 9, 2, h, 0, tzinfo=UTC) for h in range(5)]
+    post_panel = _make_panel(
+        panel_id="cme_zero_warmup",
+        symbols=("ZN=F",),
+        timestamps=post_ts,
+        log_rv_by_symbol={"ZN=F": np.full(len(post_ts), -5.0, dtype=np.float64)},
+    )
+    empty_cal = MacroCalendar(events=(), schema_version="1.0")
+    raw_1h = _linear_deciles(-7.0, -5.0)[np.newaxis, np.newaxis, :]
+    post_bundles = [
+        _make_bundle(
+            panel_id=post_panel.spec.panel_id,
+            origin_ts=ts,
+            symbols=("ZN=F",),
+            values=raw_1h,
+        )
+        for ts in post_ts
+    ]
+    post_run = _make_forecast_run(panel=post_panel, bundles=post_bundles, horizon=1)
+    cold_run = OnlineCalibrationEngine.run(
+        post_run,
+        panel=post_panel,
+        calendar=empty_cal,
+        calibrator=ECCCalibrator(name="ecc_warmed"),
+        warmup_before_utc=TIMESFM3_CUTOFF_UTC,
+    )
+    assert cold_run.warmup_before_utc is None
+    assert len(cold_run.bundles) == len(post_ts)
+    assert all(cb.warmup_used is False for cb in cold_run.bundles)
+    cold_rep = evaluate(cold_run, panel=post_panel, calendar=empty_cal, horizon_step=1)
+    assert cold_rep.warmup_before_utc is None
+
+
+

@@ -795,6 +795,12 @@ class QuantileRegForecaster(_ExpandingQuantileForecasterBase):
             resolved_name = (
                 base_name if self._alpha == 0.01 else f"{base_name}_a{self._alpha:g}"
             )
+            if (
+                not isinstance(refit_every_n_bars, bool)
+                and isinstance(refit_every_n_bars, int)
+                and refit_every_n_bars != 1
+            ):
+                resolved_name = f"{resolved_name}_r{refit_every_n_bars}"
         super().__init__(
             use_calendar=use_calendar,
             refit_every_n_bars=refit_every_n_bars,
@@ -926,11 +932,19 @@ class LightGBMForecaster(_ExpandingQuantileForecasterBase):
         self._num_leaves = num_leaves
         self._min_child_samples = min_child_samples
         self._seed = seed
-        resolved_name = (
-            name
-            if name is not None
-            else ("lgbm_quantile_cal" if use_calendar else "lgbm_quantile")
-        )
+        if name is not None:
+            resolved_name = name
+        else:
+            base_name = "lgbm_quantile_cal" if use_calendar else "lgbm_quantile"
+            resolved_name = (
+                f"{base_name}_r{refit_every_n_bars}"
+                if (
+                    not isinstance(refit_every_n_bars, bool)
+                    and isinstance(refit_every_n_bars, int)
+                    and refit_every_n_bars != 1
+                )
+                else base_name
+            )
         super().__init__(
             use_calendar=use_calendar,
             refit_every_n_bars=refit_every_n_bars,

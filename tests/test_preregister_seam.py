@@ -497,6 +497,132 @@ def test_seal_and_score_error_guards(tmp_path: Path) -> None:
             clock=FrozenClock(datetime(2026, 12, 4, 14, 5, tzinfo=UTC)),
         )
 
+    # 7. Item 7 provenance & schema hardening in seal_lock() and _verify_and_parse_lock()
+    # (a) Misaligned origin_ts + (horizon_step - 1)h != target_hour -> TargetEventMismatchError
+    misaligned_origin = datetime(2026, 12, 4, 11, 0, tzinfo=UTC)  # 2h before 13:00Z, not 1h!
+    misaligned_th = np.array(
+        [
+            np.datetime64("2026-12-04T11:00:00", "s"),
+            np.datetime64("2026-12-04T13:00:00", "s"),  # matches shock_hour, violates origin+(h-1)
+        ],
+        dtype="datetime64[s]",
+    )
+    misaligned_bundle = ForecastBundle(
+        panel_id=CME_PANEL_SPEC.panel_id,
+        origin_ts=misaligned_origin,
+        target_hours=misaligned_th,
+        symbols=CME_PANEL_SPEC.symbols,
+        target_kind="log_rv_gk",
+        quantiles=DEFAULT_QUANTILES,
+        values=bundle.values[:, :2, :].copy(),
+        forecaster_name="timesfm3_mv",
+        license_tag="NON_COMMERCIAL_RESEARCH_ONLY",
+        leakage_regime="LIVE_PREREGISTERED",
+        crossing_fixed_count=0,
+        underfilled=False,
+        actual_context_len=2048,
+    )
+    with pytest.raises(TargetEventMismatchError):
+        seal_lock(
+            misaligned_bundle,
+            event=DEC4_NFP,
+            horizon_step=2,
+            policy_name="ecc_pure",
+            output_dir=tmp_path / "hardening",
+            clock=valid_clock,
+        )
+
+    # (b) Duplicate symbols rejected by seal_lock()
+    dup_sym_bundle = _make_dec4_bundle(
+        symbols=("ES=F", "ES=F"),
+        policy_name=None,
+    )
+    with pytest.raises(ValueError, match="unique"):
+        seal_lock(
+            dup_sym_bundle,
+            event=DEC4_NFP,
+            horizon_step=2,
+            policy_name="native",
+            output_dir=tmp_path / "hardening",
+            clock=valid_clock,
+        )
+
+    # (c) Blank policy_name rejected; padded policy_name stripped in lock_id and persisted JSON
+    with pytest.raises(ValueError, match="policy_name"):
+        seal_lock(
+            bundle,
+            event=DEC4_NFP,
+            horizon_step=2,
+            policy_name="   ",
+            output_dir=tmp_path / "hardening",
+            clock=valid_clock,
+        )
+    padded_receipt = seal_lock(
+        bundle,
+        event=DEC4_NFP,
+        horizon_step=2,
+        policy_name="  ecc_pure  ",
+        output_dir=tmp_path / "hardening_padded",
+        clock=valid_clock,
+    )
+    padded_payload = json.loads(padded_receipt.lock_path.read_text(encoding="utf-8"))
+    assert padded_payload["policy_name"] == "ecc_pure"
+    assert "__ecc_pure__h2" in padded_receipt.lock_id
+
+    # (d) Re-hashed forged locks violating horizon alignment, unique symbols, or license_notice
+    def _write_rehashed_lock(mutated: dict, subdir: str) -> Path:
+        f_bytes = (
+            json.dumps(mutated, sort_keys=True, indent=2, separators=(",", ": ")) + "\n"
+        ).encode("utf-8")
+        f_dir = tmp_path / subdir
+        f_dir.mkdir(parents=True, exist_ok=True)
+        f_path = f_dir / f"{mutated['lock_id']}.json"
+        f_path.write_bytes(f_bytes)
+        f_sha = hashlib.sha256(f_bytes).hexdigest()
+        (f_dir / f"{mutated['lock_id']}.sha256").write_text(
+            f"{f_sha}  {f_path.name}\n",
+            encoding="utf-8",
+        )
+        return f_path
+
+    base_valid = json.loads(original_bytes.decode("utf-8"))
+    # Misaligned origin_ts_utc (11:00Z + (2-1)h != 13:00Z)
+    bad_origin_lock = _write_rehashed_lock(
+        {**base_valid, "origin_ts_utc": "2026-12-04T11:00:00Z"},
+        "forged_origin",
+    )
+    with pytest.raises(TamperedLockError):
+        score_lock(
+            bad_origin_lock,
+            panel=panel,
+            clock=FrozenClock(datetime(2026, 12, 4, 14, 5, tzinfo=UTC)),
+        )
+
+    # Duplicate symbols in lock JSON
+    bad_dup_lock = _write_rehashed_lock(
+        {**base_valid, "symbols": ["ES=F", "ES=F"]},
+        "forged_dupsym",
+    )
+    with pytest.raises(TamperedLockError):
+        score_lock(
+            bad_dup_lock,
+            panel=panel,
+            clock=FrozenClock(datetime(2026, 12, 4, 14, 5, tzinfo=UTC)),
+        )
+
+    # Blank or non-string license_notice in lock JSON
+    for label, bad_notice in (("blank", "   "), ("non_str", 123)):
+        bad_notice_lock = _write_rehashed_lock(
+            {**base_valid, "license_notice": bad_notice},
+            f"forged_notice_{label}",
+        )
+        with pytest.raises(TamperedLockError):
+            score_lock(
+                bad_notice_lock,
+                panel=panel,
+                clock=FrozenClock(datetime(2026, 12, 4, 14, 5, tzinfo=UTC)),
+            )
+
 
 def test_full_vertical_tracer_bullet_cme_and_crypto_offline(tmp_path: Path) -> None:
     """Wires InMemoryFeed -> build_panel -> forecast -> ECC -> seal_lock -> score_lock in < 1s."""
@@ -616,11 +742,11 @@ def test_cli_fetch_validate_cal_seal_and_score_offline(tmp_path: Path) -> None:
     """Exercises thin CLI subcommands fetch, validate-cal, seal (--dry-run + live), and score."""
     # Build synthetic CME and Crypto panels with an aligned post-cutoff NFP spike + Dec 4 NFP
     nov_nfp = MacroEvent(
-        event_id="2026-11-06_NFP",
+        event_id="2026-11-27_NFP",
         event_family="NFP",
-        scheduled_utc=datetime(2026, 11, 6, 13, 30, tzinfo=UTC),
-        shock_hour=datetime(2026, 11, 6, 13, 0, tzinfo=UTC),
-        known_before_utc=datetime(2026, 10, 7, 13, 30, tzinfo=UTC),
+        scheduled_utc=datetime(2026, 11, 27, 13, 30, tzinfo=UTC),
+        shock_hour=datetime(2026, 11, 27, 13, 0, tzinfo=UTC),
+        known_before_utc=datetime(2026, 10, 28, 13, 30, tzinfo=UTC),
         source_ref="BLS 2026",
     )
     cal_path = tmp_path / "calendar.json"
@@ -640,8 +766,8 @@ def test_cli_fetch_validate_cal_seal_and_score_offline(tmp_path: Path) -> None:
     }
     cal_path.write_text(json.dumps(cal_payload, indent=2) + "\n", encoding="utf-8")
 
-    start = datetime(2026, 10, 20, 0, 0, tzinfo=UTC)
-    n_hours = 1120  # covers Oct 20 through Dec 5 15:00Z
+    start = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
+    n_hours = 360  # covers Nov 20 through Dec 4 23:00Z (> 168h for full HAR lags & alignment)
     timestamps = [start + timedelta(hours=i) for i in range(n_hours)]
     nov_idx = timestamps.index(nov_nfp.shock_hour)
     dec_idx = timestamps.index(DEC4_NFP.shock_hour)
@@ -1206,3 +1332,144 @@ def test_cli_seal_horizon_aligned_replay_offsets_and_fast_locks_first(tmp_path: 
     final_locks = sorted(p.name for p in locks_dir.glob("*.json"))
     assert len(final_locks) == 3
     assert any("timesfm3_mv__ctx24__ecc_pure__h2.json" in name for name in final_locks)
+
+
+def test_cli_seal_max_ffill_bars_default_168_and_strict_override(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Item 1: seal handles a 30-bar gap with default --max-ffill-bars 168 and fails at 24."""
+    # Strict ExperimentCellSpec default (24) remains completely untouched
+    assert (
+        ExperimentCellSpec(
+            panel_id=CME_PANEL_SPEC.panel_id,
+            target="ilar_gk",
+            context_len=64,
+            horizon=4,
+            encoder=BinarySpikeEncoder(),
+        ).max_ffill_bars
+        == 24
+    )
+
+    cal_path = tmp_path / "cal_ffill.json"
+    cal_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "events": [
+                    {
+                        "event_id": DEC4_NFP.event_id,
+                        "event_family": DEC4_NFP.event_family,
+                        "scheduled_utc": DEC4_NFP.scheduled_utc.isoformat().replace("+00:00", "Z"),
+                        "shock_hour": DEC4_NFP.shock_hour.isoformat().replace("+00:00", "Z"),
+                        "known_before_utc": DEC4_NFP.known_before_utc.isoformat().replace(
+                            "+00:00", "Z"
+                        ),
+                        "source_ref": DEC4_NFP.source_ref,
+                    }
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 80 hourly bars ending at 2026-12-04T15:00Z with a 30-bar ZERO_VOLUME outage on NG=F
+    end_excl = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+    n_hours = 80
+    start = end_excl - timedelta(hours=n_hours)
+    timestamps = [start + timedelta(hours=i) for i in range(n_hours)]
+
+    log_rv_by_sym = {
+        sym: np.full(n_hours, -6.5, dtype=np.float64) for sym in CME_PANEL_SPEC.symbols
+    }
+    ng_vols = np.full(n_hours, 10_000.0, dtype=np.float64)
+    ng_vols[20:50] = 0.0  # 30 consecutive ZERO_VOLUME bars (> 24, <= 168)
+
+    gap_panel = _make_panel(
+        CME_PANEL_SPEC,
+        timestamps,
+        log_rv_by_sym,
+        volumes_by_symbol={"NG=F": ng_vols},
+    )
+    cache_dir = tmp_path / "cache"
+    save_panel_cache(gap_panel, cache_dir)
+    seal_clock = FrozenClock(datetime(2026, 12, 4, 12, 45, tzinfo=UTC))
+
+    # 1. Explicit --max-ffill-bars 24 fails cleanly with exit code 1 on the 30-bar gap
+    rc_strict = cli_main(
+        [
+            "seal",
+            "--event",
+            "2026-12-04_NFP",
+            "--calendar",
+            str(cal_path),
+            "--panel",
+            "cme",
+            "--targets",
+            "ilar_gk",
+            "--forecaster",
+            "fake",
+            "--contexts",
+            "64",
+            "--max-ffill-bars",
+            "24",
+            "--cache-dir",
+            str(cache_dir),
+            "--output-dir",
+            str(tmp_path / "locks_strict"),
+        ],
+        clock=seal_clock,
+    )
+    assert rc_strict == 1
+    assert "ERROR:" in capsys.readouterr().err
+
+    # 2. Default --max-ffill-bars (168) succeeds cleanly on the exact same 30-bar gap
+    locks_default = tmp_path / "locks_default"
+    rc_default = cli_main(
+        [
+            "seal",
+            "--event",
+            "2026-12-04_NFP",
+            "--calendar",
+            str(cal_path),
+            "--panel",
+            "cme",
+            "--targets",
+            "ilar_gk",
+            "--forecaster",
+            "fake",
+            "--contexts",
+            "64",
+            "--cache-dir",
+            str(cache_dir),
+            "--output-dir",
+            str(locks_default),
+        ],
+        clock=seal_clock,
+    )
+    assert rc_default == 0
+    _ = capsys.readouterr()
+    sealed_files = sorted(locks_default.glob("*.json"))
+    assert len(sealed_files) == 2
+
+    # 3. Negative --max-ffill-bars fails cleanly with exit code 1
+    rc_neg = cli_main(
+        [
+            "seal",
+            "--event",
+            "2026-12-04_NFP",
+            "--calendar",
+            str(cal_path),
+            "--panel",
+            "cme",
+            "--max-ffill-bars",
+            "-1",
+            "--dry-run",
+        ],
+        clock=seal_clock,
+    )
+    assert rc_neg == 1
+    assert "--max-ffill-bars" in capsys.readouterr().err
+

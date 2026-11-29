@@ -280,6 +280,11 @@ def _verify_and_parse_lock(lock_path: Path) -> tuple[dict[str, Any], str]:
         raise TamperedLockError(
             f"Lock JSON {lock_path.name} has unsupported license_tag={parsed['license_tag']!r}"
         )
+    license_notice = parsed["license_notice"]
+    if not isinstance(license_notice, str) or not license_notice.strip():
+        raise TamperedLockError(
+            f"Lock JSON {lock_path.name} has invalid license_notice={license_notice!r}"
+        )
 
     try:
         origin_ts = parse_utc_iso(parsed["origin_ts_utc"], "origin_ts_utc")
@@ -288,6 +293,14 @@ def _verify_and_parse_lock(lock_path: Path) -> tuple[dict[str, Any], str]:
         scheduled_utc = parse_utc_iso(parsed["event_scheduled_utc"], "event_scheduled_utc")
     except ValueError as exc:
         raise TamperedLockError(f"Invalid timestamp in {lock_path.name}: {exc}") from exc
+
+    expected_target_hour = origin_ts + timedelta(hours=horizon_step_val - 1)
+    if target_hour != expected_target_hour:
+        raise TamperedLockError(
+            f"Lock JSON {lock_path.name} violates horizon alignment: "
+            f"origin_ts ({origin_ts.isoformat()}) + (h={horizon_step_val} - 1)h "
+            f"!= target_hour ({target_hour.isoformat()})"
+        )
 
     bar_close_utc = target_hour + timedelta(hours=1)
     if not (origin_ts <= sealed_at < target_hour <= scheduled_utc < bar_close_utc):
@@ -299,8 +312,13 @@ def _verify_and_parse_lock(lock_path: Path) -> tuple[dict[str, Any], str]:
 
     predictions = parsed["predictions"]
     symbols = parsed["symbols"]
-    if not isinstance(symbols, list) or not symbols or not all(isinstance(s, str) for s in symbols):
-        raise TamperedLockError(f"Lock JSON {lock_path.name} has invalid symbols list")
+    if (
+        not isinstance(symbols, list)
+        or not symbols
+        or not all(isinstance(s, str) and bool(s) for s in symbols)
+        or len(set(symbols)) != len(symbols)
+    ):
+        raise TamperedLockError(f"Lock JSON {lock_path.name} has invalid or duplicate symbols list")
     if not isinstance(predictions, Mapping):
         raise TamperedLockError(f"Lock JSON {lock_path.name} has invalid predictions mapping")
     for sym in symbols:
@@ -354,6 +372,12 @@ def seal_lock(
         raise TypeError(f"event must be a MacroEvent, got {type(event)!r}")
     if not isinstance(policy_name, str) or not policy_name.strip():
         raise ValueError(f"policy_name must be a non-empty str, got {policy_name!r}")
+    clean_policy_name = policy_name.strip()
+
+    if not bundle.symbols or len(set(bundle.symbols)) != len(bundle.symbols):
+        raise ValueError(
+            f"bundle.symbols must be non-empty with unique symbols, got {bundle.symbols!r}"
+        )
 
     n_horizon = len(bundle.target_hours)
     if (
@@ -367,10 +391,17 @@ def seal_lock(
 
     h_idx = horizon_step - 1
     target_hour = _dt64_to_utc_datetime(bundle.target_hours[h_idx])
+    origin_ts = ensure_utc_datetime(bundle.origin_ts, "bundle.origin_ts")
     event_shock = ensure_utc_datetime(event.shock_hour, "event.shock_hour")
     event_scheduled = ensure_utc_datetime(event.scheduled_utc, "event.scheduled_utc")
     event_known_before = ensure_utc_datetime(event.known_before_utc, "event.known_before_utc")
 
+    expected_target_hour = origin_ts + timedelta(hours=horizon_step - 1)
+    if target_hour != expected_target_hour:
+        raise TargetEventMismatchError(
+            f"bundle.target_hours[{h_idx}] ({target_hour.isoformat()}) does not match "
+            f"origin_ts + (horizon_step - 1)h ({expected_target_hour.isoformat()})"
+        )
     if not (event_shock <= event_scheduled < event_shock + timedelta(hours=1)):
         raise TargetEventMismatchError(
             f"MacroEvent {event.event_id!r} scheduled_utc ({event_scheduled.isoformat()}) "
@@ -382,7 +413,6 @@ def seal_lock(
             f"event {event.event_id!r} shock_hour ({event_shock.isoformat()})"
         )
 
-    origin_ts = ensure_utc_datetime(bundle.origin_ts, "bundle.origin_ts")
     sealed_at = ensure_utc_datetime(clock(), "clock()")
 
     if sealed_at < origin_ts:
@@ -415,7 +445,7 @@ def seal_lock(
         target_kind=bundle.target_kind,
         forecaster_name=bundle.forecaster_name,
         actual_context_len=bundle.actual_context_len,
-        policy_name=policy_name,
+        policy_name=clean_policy_name,
         horizon_step=horizon_step,
     )
 
@@ -456,7 +486,7 @@ def seal_lock(
         "panel_id": bundle.panel_id,
         "target_kind": bundle.target_kind,
         "forecaster_name": bundle.forecaster_name,
-        "policy_name": policy_name,
+        "policy_name": clean_policy_name,
         "calibrator_name": bundle.policy_name if is_calibrated else None,
         "warmup_used": bundle.warmup_used if is_calibrated else False,
         "horizon_step": horizon_step,

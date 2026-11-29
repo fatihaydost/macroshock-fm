@@ -71,6 +71,7 @@ class TimesFM3Config:
             raise ValueError(
                 f"TimesFM3Config.model_id must be a non-empty str, got {self.model_id!r}"
             )
+        object.__setattr__(self, "model_id", self.model_id.strip())
         for flag_name in (
             "multivariate",
             "use_symmetric_averaging",
@@ -121,13 +122,28 @@ class TimesFM3BatchRequest:
 TimesFM3Backend = Callable[[TimesFM3BatchRequest], np.ndarray]
 
 
-def _default_repo_root() -> Path:
-    """Locate the enclosing git repository root (including git worktrees), falling back to cwd."""
-    cwd = Path.cwd()
-    for candidate in (cwd, *cwd.parents):
+def _find_enclosing_git_root(start: Path) -> Path | None:
+    """Walk upward from start to locate an enclosing git repository or worktree root."""
+    for candidate in (start, *start.parents):
         if (candidate / ".git").exists():
             return candidate
-    return cwd
+    return None
+
+
+def _default_repo_roots() -> tuple[Path, ...]:
+    """Collect all enclosing git repository roots from both cwd and package location."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for start in (Path.cwd(), Path(__file__).resolve().parent):
+        found = _find_enclosing_git_root(start)
+        if found is not None:
+            key = found.expanduser().resolve(strict=False)
+            if key not in seen:
+                seen.add(key)
+                roots.append(found)
+    if not roots:
+        roots.append(Path.cwd())
+    return tuple(roots)
 
 
 def _lexical_absolute(path: Path) -> Path:
@@ -138,20 +154,24 @@ def _lexical_absolute(path: Path) -> Path:
 
 
 def _validate_weight_hygiene(model_id: str, repo_root: Path | None) -> None:
-    """Reject any model_id pointing to or resolving inside repo_root (ADR-0005)."""
-    raw_root = repo_root if repo_root is not None else _default_repo_root()
-    lexical_root = _lexical_absolute(raw_root)
-    resolved_root = raw_root.expanduser().resolve(strict=False)
+    """Reject any model_id pointing to or resolving inside repository roots (ADR-0005)."""
+    roots = (repo_root,) if repo_root is not None else _default_repo_roots()
+    root_pairs = tuple(
+        (_lexical_absolute(root), root.expanduser().resolve(strict=False)) for root in roots
+    )
 
-    def _is_inside_repo(candidate: Path) -> bool:
+    def _matching_root(candidate: Path) -> Path | None:
         lex = _lexical_absolute(candidate)
         res = candidate.expanduser().resolve(strict=False)
-        return (
-            lex.is_relative_to(lexical_root)
-            or lex.is_relative_to(resolved_root)
-            or res.is_relative_to(lexical_root)
-            or res.is_relative_to(resolved_root)
-        )
+        for lexical_root, resolved_root in root_pairs:
+            if (
+                lex.is_relative_to(lexical_root)
+                or lex.is_relative_to(resolved_root)
+                or res.is_relative_to(lexical_root)
+                or res.is_relative_to(resolved_root)
+            ):
+                return resolved_root
+        return None
 
     cleaned = model_id.strip()
     is_file_uri = cleaned.lower().startswith("file://")
@@ -164,32 +184,39 @@ def _validate_weight_hygiene(model_id: str, repo_root: Path | None) -> None:
     expanded_str = os.path.expanduser(candidate_str)
 
     if is_file_uri or candidate_str.startswith("~") or os.path.isabs(expanded_str):
-        if _is_inside_repo(Path(expanded_str)):
+        matched_root = _matching_root(Path(expanded_str))
+        if matched_root is not None:
             raise WeightHygieneError(
                 f"TimesFM 3.0 model_id {model_id!r} resolves inside repository root "
-                f"{resolved_root}; non-commercial weights must reside exclusively in external "
+                f"{matched_root}; non-commercial weights must reside exclusively in external "
                 "Hugging Face cache (ADR-0005)."
             )
         return
 
     rel_path = Path(expanded_str)
-    repo_candidate = resolved_root / rel_path
-    lex_repo_candidate = lexical_root / rel_path
     cwd_candidate = Path.cwd() / rel_path
 
-    if repo_candidate.exists() or repo_candidate.is_symlink() or lex_repo_candidate.is_symlink():
-        if _is_inside_repo(repo_candidate) or _is_inside_repo(lex_repo_candidate):
-            raise WeightHygieneError(
-                f"TimesFM 3.0 model_id {model_id!r} matches a local path inside repository root "
-                f"{resolved_root} (ADR-0005)."
-            )
-        return
+    for lexical_root, resolved_root in root_pairs:
+        repo_candidate = resolved_root / rel_path
+        lex_repo_candidate = lexical_root / rel_path
+        if (
+            repo_candidate.exists()
+            or repo_candidate.is_symlink()
+            or lex_repo_candidate.is_symlink()
+        ):
+            matched_root = _matching_root(repo_candidate) or _matching_root(lex_repo_candidate)
+            if matched_root is not None:
+                raise WeightHygieneError(
+                    f"TimesFM 3.0 model_id {model_id!r} matches a local path inside repository "
+                    f"root {matched_root} (ADR-0005)."
+                )
 
     if cwd_candidate.exists() or cwd_candidate.is_symlink():
-        if _is_inside_repo(cwd_candidate):
+        matched_root = _matching_root(cwd_candidate)
+        if matched_root is not None:
             raise WeightHygieneError(
                 f"TimesFM 3.0 model_id {model_id!r} resolves inside repository root "
-                f"{resolved_root} (ADR-0005)."
+                f"{matched_root} (ADR-0005)."
             )
         return
 
@@ -202,7 +229,9 @@ def _validate_weight_hygiene(model_id: str, repo_root: Path | None) -> None:
     ends_with_sep = expanded_str.endswith(("/", "\\"))
     first_part = rel_path.parts[0] if rel_path.parts else ""
     under_blocked_dir = first_part.lower() in _BLOCKED_LOCAL_ROOT_DIRS
-    first_dir_in_repo = bool(first_part) and (resolved_root / first_part).exists()
+    first_dir_in_repo = bool(first_part) and any(
+        (resolved_root / first_part).exists() for _, resolved_root in root_pairs
+    )
     looks_like_hf_id = bool(_HF_REPO_ID_RE.match(expanded_str))
 
     looks_like_local_path = (
@@ -216,13 +245,19 @@ def _validate_weight_hygiene(model_id: str, repo_root: Path | None) -> None:
         or not looks_like_hf_id
     )
 
-    if looks_like_local_path and (
-        _is_inside_repo(repo_candidate) or _is_inside_repo(cwd_candidate)
-    ):
-        raise WeightHygieneError(
-            f"TimesFM 3.0 model_id {model_id!r} resolves to a repository-local weight path under "
-            f"{resolved_root}; store weights exclusively outside the repository (ADR-0005)."
-        )
+    if looks_like_local_path:
+        matched_root = _matching_root(cwd_candidate)
+        if matched_root is None:
+            for _, resolved_root in root_pairs:
+                matched_root = _matching_root(resolved_root / rel_path)
+                if matched_root is not None:
+                    break
+        if matched_root is not None:
+            raise WeightHygieneError(
+                f"TimesFM 3.0 model_id {model_id!r} resolves to a repository-local weight path "
+                f"under {matched_root}; store weights exclusively outside the repository "
+                "(ADR-0005)."
+            )
 
 
 def _select_per_core_batch_size(context_len: int, active_variates: int) -> int:
@@ -289,7 +324,6 @@ class _LazyTimesFM3EvaluatorBackend:
 
     def __init__(self, config: TimesFM3Config, *, device: str | None = None) -> None:
         self._config = config
-        self._requested_device = device
         self._active_device: str | None = device
         self._evaluator: Any = None
 
@@ -374,12 +408,23 @@ class _LazyTimesFM3EvaluatorBackend:
 
     def __call__(self, request: TimesFM3BatchRequest) -> np.ndarray:
         torch, evaluator_cls = self._import_runtime()
+        oom_triggered = False
+        evaluator: Any = None
         try:
-            evaluator = self._ensure_evaluator(torch, evaluator_cls, request.per_core_batch_size)
-            return self._predict_once(evaluator, request)
-        except torch.cuda.OutOfMemoryError:
-            if not self._config.allow_cpu_fallback or self._active_device == "cpu":
-                raise
+            try:
+                evaluator = self._ensure_evaluator(
+                    torch, evaluator_cls, request.per_core_batch_size
+                )
+                return self._predict_once(evaluator, request)
+            except torch.cuda.OutOfMemoryError:
+                if not self._config.allow_cpu_fallback or self._active_device == "cpu":
+                    raise
+                oom_triggered = True
+
+            # Exited the except block cleanly so OOM traceback tensor references are released
+            # before moving the model to CPU and flushing CUDA cache (4 GB RTX 3050 safety).
+            assert oom_triggered
+            evaluator = None
             self._fallback_to_cpu(torch)
             evaluator = self._ensure_evaluator(torch, evaluator_cls, request.per_core_batch_size)
             return self._predict_once(evaluator, request)

@@ -501,6 +501,9 @@ def _cmd_seal(
     horizon_step = int(args.horizon_step)
     if horizon_step < 1:
         raise ValueError(f"--horizon-step must be >= 1, got {horizon_step}")
+    max_ffill_bars = int(args.max_ffill_bars)
+    if max_ffill_bars < 0:
+        raise ValueError(f"--max-ffill-bars must be >= 0, got {max_ffill_bars}")
 
     live_origin_ts = event.shock_hour - timedelta(hours=horizon_step - 1)
     mode = cast(ForecasterMode, args.forecaster)
@@ -521,7 +524,8 @@ def _cmd_seal(
         print(
             f"[DRY-RUN] event={event.event_id} shock_hour={format_utc_iso(event.shock_hour)} "
             f"origin_ts={format_utc_iso(live_origin_ts)} h={horizon_step} "
-            f"clock={format_utc_iso(now_utc)} status={window_status}"
+            f"max_ffill_bars={max_ffill_bars} clock={format_utc_iso(now_utc)} "
+            f"status={window_status}"
         )
         planned = 0
         # Phase 1: fast native locks (log_har first, then single-window LiveOrigin native)
@@ -636,6 +640,7 @@ def _cmd_seal(
                     horizon=horizon,
                     encoder=encoder,
                     underfill_policy=underfill_policy,
+                    max_ffill_bars=max_ffill_bars,
                 )
                 live_run = run_rolling_forecasts(
                     panel,
@@ -1108,6 +1113,21 @@ def _build_matrix_jobs(
                 uf_policy=underfill_policy,
                 policies=dense_policies,
             )
+        if "quantile_reg" in selected_forecasters:
+            _add(
+                job_suite="dense",
+                prefix="dense",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="tier1_core",
+                fkey="quantile_reg_dense",
+                enc="binary",
+                ctx=None,
+                sched="dense",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=dense_policies,
+            )
         if "lightgbm" in selected_forecasters:
             _add(
                 job_suite="dense",
@@ -1444,14 +1464,12 @@ def _instantiate_matrix_forecaster(
         return LogHARHoDForecaster(use_calendar=True, alpha=1.0, name="log_har_hod_cal")
     if key == "quantile_reg":
         return QuantileRegForecaster(use_calendar=True, refit_every_n_bars=1)
+    if key == "quantile_reg_dense":
+        return QuantileRegForecaster(use_calendar=True, refit_every_n_bars=24)
     if key == "lightgbm":
         return LightGBMForecaster(use_calendar=True, refit_every_n_bars=1)
     if key == "lightgbm_dense":
-        return LightGBMForecaster(
-            use_calendar=True,
-            refit_every_n_bars=24,
-            name="lgbm_quantile_cal_r24",
-        )
+        return LightGBMForecaster(use_calendar=True, refit_every_n_bars=24)
     if key == "timesfm25":
         return TimesFM25Forecaster(name="timesfm25")
     if key == "chronos2":
@@ -1703,6 +1721,13 @@ def _cmd_run_matrix(
             calibrator = _build_calibrator(policy)
             if policy == "ecc_warmed":
                 pre_bundles = () if warmup_run is None else warmup_run.bundles
+                if not pre_bundles:
+                    print(
+                        f"NOTICE: skipping ecc_warmed for {job.cell_label} "
+                        "(zero pre-cutoff warmup bundles available)",
+                        file=sys.stderr,
+                    )
+                    continue
                 combined_run = ForecastRun(
                     cell_id=forecast_run.cell_id,
                     spec=cell_spec,
@@ -1909,6 +1934,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="strict",
         choices=("strict", "truncate_and_record"),
         help="Context underfill handling (default: strict).",
+    )
+    p_seal.add_argument(
+        "--max-ffill-bars",
+        type=int,
+        default=DEFAULT_MATRIX_MAX_FFILL_BARS,
+        help="Causal forward-fill gap cap inside past_targets (default: 168 for Yahoo CME).",
     )
     p_seal.add_argument(
         "--cache-dir",

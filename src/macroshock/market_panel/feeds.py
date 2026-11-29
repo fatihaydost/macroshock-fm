@@ -465,7 +465,7 @@ class BinanceFuturesFeed:
 
                 if open_time_ms < start_ms or open_time_ms >= end_ms:
                     continue
-                # Drop any in-progress unclosed candle to prevent partial-bar lookahead.
+                # Drop any in-progress unclosed Hourly Bar to prevent partial-bar lookahead.
                 if close_time_ms > now_ms:
                     continue
                 if open_time_ms in seen_open_ms:

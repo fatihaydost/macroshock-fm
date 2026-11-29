@@ -19,10 +19,26 @@ from macroshock.forecasting import ForecastBundle
 
 _CALM_BUCKET: str = "CALM"
 _ALL_MACRO_BUCKET: str = "ALL_MACRO"
+_OTHER_MACRO_BUCKET: str = "OTHER_MACRO"
 _ENERGY_BUCKETS: frozenset[str] = frozenset({"EIA_OIL", "EIA_GAS"})
 _NON_MACRO_POOL_BUCKETS: frozenset[str] = frozenset({"CALM", "EIA_OIL", "EIA_GAS"})
+_ECC_EXPLICIT_BUCKETS: frozenset[str] = frozenset(
+    {"CALM", "FOMC", "CPI", "NFP", "EIA_OIL", "EIA_GAS", "OTHER_MACRO"}
+)
 _QUANTILE_MATCH_ATOL: float = 1e-9
 _NORMAL_Q90_Z: float = 1.2815515655446004
+
+
+def _fold_ecc_bucket(bucket: str) -> str:
+    """Fold secondary macro families into OTHER_MACRO and reject reserved ALL_MACRO."""
+    if bucket == _ALL_MACRO_BUCKET:
+        raise ValueError(
+            f"Reserved shrinkage pool bucket {_ALL_MACRO_BUCKET!r} cannot be passed as an "
+            "ECC regime bucket"
+        )
+    if bucket in _ECC_EXPLICIT_BUCKETS:
+        return bucket
+    return _OTHER_MACRO_BUCKET
 
 
 def _find_quantile_index(quantiles: tuple[float, ...], target_level: float) -> int:
@@ -44,7 +60,11 @@ def _finite_sample_conformal_quantile(scores: deque[float], alpha: float) -> flo
     n = len(scores)
     if n == 0:
         return 0.0
+    if n == 1:
+        return float(scores[0])
     rank = min(n, max(1, math.ceil((n + 1) * (1.0 - alpha) - 1e-12)))
+    if n <= 128:
+        return float(sorted(scores)[rank - 1])
     arr = np.fromiter(scores, dtype=np.float64, count=n)
     return float(np.partition(arr, rank - 1)[rank - 1])
 
@@ -64,7 +84,8 @@ def _apply_shifted_quantiles(
     preserved rather than overwritten by neighboring raw deciles.
     """
     out = np.array(raw_row, dtype=np.float64, copy=True)
-    if out.shape[0] > 1 and bool(np.any(out[1:] < out[:-1])):
+    n_q = out.shape[0]
+    if n_q > 1 and (out[1:] < out[:-1]).any():
         out = np.maximum.accumulate(out)
 
     q_hi_cal = float(out[q_hi_idx]) + delta_hi
@@ -78,21 +99,20 @@ def _apply_shifted_quantiles(
         out[q_lo_idx] = q_lo_cal
         out[q_hi_idx] = q_hi_cal
         if q_lo_idx > 0:
-            out[:q_lo_idx] = np.minimum(out[:q_lo_idx], q_lo_cal)
+            np.minimum(out[:q_lo_idx], q_lo_cal, out=out[:q_lo_idx])
         if q_hi_idx > q_lo_idx + 1:
-            out[q_lo_idx + 1 : q_hi_idx] = np.clip(
-                out[q_lo_idx + 1 : q_hi_idx], q_lo_cal, q_hi_cal
-            )
-        if q_hi_idx + 1 < out.shape[0]:
-            out[q_hi_idx + 1 :] = np.maximum(out[q_hi_idx + 1 :], q_hi_cal)
+            mid_slice = out[q_lo_idx + 1 : q_hi_idx]
+            np.clip(mid_slice, q_lo_cal, q_hi_cal, out=mid_slice)
+        if q_hi_idx + 1 < n_q:
+            np.maximum(out[q_hi_idx + 1 :], q_hi_cal, out=out[q_hi_idx + 1 :])
     else:
         out[q_hi_idx] = q_hi_cal
         if q_hi_idx > 0:
-            out[:q_hi_idx] = np.minimum(out[:q_hi_idx], q_hi_cal)
-        if q_hi_idx + 1 < out.shape[0]:
-            out[q_hi_idx + 1 :] = np.maximum(out[q_hi_idx + 1 :], q_hi_cal)
+            np.minimum(out[:q_hi_idx], q_hi_cal, out=out[:q_hi_idx])
+        if q_hi_idx + 1 < n_q:
+            np.maximum(out[q_hi_idx + 1 :], q_hi_cal, out=out[q_hi_idx + 1 :])
 
-    if out.shape[0] > 1 and bool(np.any(out[1:] < out[:-1])):
+    if n_q > 1 and (out[1:] < out[:-1]).any():
         out = np.maximum.accumulate(out)
     return out
 
@@ -297,24 +317,36 @@ class ECCCalibrator:
             _find_quantile_index(bundle.quantiles, self._alpha) if self._two_sided else None
         )
 
+        # Validate all horizons and timestamps before mutating self._pending.
+        folded_buckets: list[str] = []
+        target_dts: list[datetime] = []
+        for h_idx in range(horizon):
+            raw_bucket = horizon_regimes[h_idx]
+            if not isinstance(raw_bucket, str) or not raw_bucket:
+                raise ValueError(
+                    f"horizon_regimes[{h_idx}] must be a non-empty str, got {raw_bucket!r}"
+                )
+            folded_buckets.append(_fold_ecc_bucket(raw_bucket))
+            target_dts.append(_dt64_to_utc_datetime(bundle.target_hours[h_idx]))
+
         calibrated = np.empty_like(bundle.values, dtype=np.float64)
+        pending_updates: list[
+            tuple[
+                tuple[datetime, datetime, int],
+                tuple[tuple[str, ...], int, int | None, np.ndarray],
+            ]
+        ] = []
         for h_idx in range(horizon):
             horizon_step = h_idx + 1
-            bucket = horizon_regimes[h_idx]
-            if not isinstance(bucket, str) or not bucket:
-                raise ValueError(
-                    f"horizon_regimes[{h_idx}] must be a non-empty str, got {bucket!r}"
-                )
-
-            target_dt = _dt64_to_utc_datetime(bundle.target_hours[h_idx])
-            pending_key = (bundle.origin_ts, target_dt, horizon_step)
+            bucket = folded_buckets[h_idx]
+            pending_key = (bundle.origin_ts, target_dts[h_idx], horizon_step)
             pending_entry = (
                 bundle.symbols,
                 q_hi_idx,
                 q_lo_idx,
                 bundle.values[:, h_idx, :].copy(),
             )
-            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+            pending_updates.append((pending_key, pending_entry))
 
             for a_idx, sym in enumerate(bundle.symbols):
                 delta_hi = self._compute_shift(
@@ -341,14 +373,18 @@ class ECCCalibrator:
                     delta_lo=delta_lo,
                 )
 
-        return CalibratedBundle(
+        result = CalibratedBundle(
             forecast=bundle,
             calibrated_values=calibrated,
             policy_name=self._name,
             warmup_used=False,
         )
+        for pending_key, pending_entry in pending_updates:
+            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+        return result
 
     def observe(self, outcome: SettledOutcome) -> None:
+        bucket = _fold_ecc_bucket(outcome.regime_bucket)
         pending_key = (outcome.origin_ts, outcome.target_hour, outcome.horizon_step)
         entries = self._pending.get(pending_key)
         if not entries:
@@ -357,9 +393,7 @@ class ECCCalibrator:
                 f"target_hour={outcome.target_hour.isoformat()}, "
                 f"horizon_step={outcome.horizon_step}; call calibrate() before observe()."
             )
-        pending_symbols, q_hi_idx, q_lo_idx, raw_slice = entries.popleft()
-        if not entries:
-            del self._pending[pending_key]
+        pending_symbols, q_hi_idx, q_lo_idx, raw_slice = entries[0]
 
         sym_to_pending_idx = {sym: idx for idx, sym in enumerate(pending_symbols)}
         missing = [s for s in outcome.symbols if s not in sym_to_pending_idx]
@@ -368,7 +402,10 @@ class ECCCalibrator:
                 f"SettledOutcome symbols {missing} were not present in calibrated forecast"
             )
 
-        bucket = outcome.regime_bucket
+        entries.popleft()
+        if not entries:
+            del self._pending[pending_key]
+
         include_in_all_macro = bucket not in _NON_MACRO_POOL_BUCKETS
         h_step = outcome.horizon_step
 
@@ -568,13 +605,24 @@ class ACICalibrator:
             _find_quantile_index(bundle.quantiles, self._alpha) if self._two_sided else None
         )
 
-        calibrated = np.empty_like(bundle.values, dtype=np.float64)
+        # Validate all horizons and timestamps before mutating self._pending.
+        target_dts: list[datetime] = []
         for h_idx in range(horizon):
             bucket = horizon_regimes[h_idx]
             if not isinstance(bucket, str) or not bucket:
                 raise ValueError(
                     f"horizon_regimes[{h_idx}] must be a non-empty str, got {bucket!r}"
                 )
+            target_dts.append(_dt64_to_utc_datetime(bundle.target_hours[h_idx]))
+
+        calibrated = np.empty_like(bundle.values, dtype=np.float64)
+        pending_updates: list[
+            tuple[
+                tuple[datetime, datetime, int],
+                tuple[tuple[str, ...], int, int | None, np.ndarray, np.ndarray],
+            ]
+        ] = []
+        for h_idx in range(horizon):
             horizon_step = h_idx + 1
 
             for a_idx, sym in enumerate(bundle.symbols):
@@ -604,8 +652,7 @@ class ACICalibrator:
                     delta_lo=delta_lo,
                 )
 
-            target_dt = _dt64_to_utc_datetime(bundle.target_hours[h_idx])
-            pending_key = (bundle.origin_ts, target_dt, horizon_step)
+            pending_key = (bundle.origin_ts, target_dts[h_idx], horizon_step)
             pending_entry = (
                 bundle.symbols,
                 q_hi_idx,
@@ -613,14 +660,17 @@ class ACICalibrator:
                 bundle.values[:, h_idx, :].copy(),
                 calibrated[:, h_idx, :].copy(),
             )
-            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+            pending_updates.append((pending_key, pending_entry))
 
-        return CalibratedBundle(
+        result = CalibratedBundle(
             forecast=bundle,
             calibrated_values=calibrated,
             policy_name=self._name,
             warmup_used=False,
         )
+        for pending_key, pending_entry in pending_updates:
+            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+        return result
 
     def observe(self, outcome: SettledOutcome) -> None:
         pending_key = (outcome.origin_ts, outcome.target_hour, outcome.horizon_step)
@@ -631,9 +681,7 @@ class ACICalibrator:
                 f"target_hour={outcome.target_hour.isoformat()}, "
                 f"horizon_step={outcome.horizon_step}; call calibrate() before observe()."
             )
-        pending_symbols, q_hi_idx, q_lo_idx, raw_slice, cal_slice = entries.popleft()
-        if not entries:
-            del self._pending[pending_key]
+        pending_symbols, q_hi_idx, q_lo_idx, raw_slice, cal_slice = entries[0]
 
         sym_to_pending_idx = {sym: idx for idx, sym in enumerate(pending_symbols)}
         missing = [s for s in outcome.symbols if s not in sym_to_pending_idx]
@@ -641,6 +689,10 @@ class ACICalibrator:
             raise ValueError(
                 f"SettledOutcome symbols {missing} were not present in calibrated forecast"
             )
+
+        entries.popleft()
+        if not entries:
+            del self._pending[pending_key]
 
         h_step = outcome.horizon_step
         for out_idx, sym in enumerate(outcome.symbols):
@@ -837,13 +889,31 @@ class VCPICalibrator:
             _find_quantile_index(bundle.quantiles, self._alpha) if self._two_sided else None
         )
 
-        calibrated = np.empty_like(bundle.values, dtype=np.float64)
+        # Validate all horizons and timestamps before mutating self._pending.
+        target_dts: list[datetime] = []
         for h_idx in range(horizon):
             bucket = horizon_regimes[h_idx]
             if not isinstance(bucket, str) or not bucket:
                 raise ValueError(
                     f"horizon_regimes[{h_idx}] must be a non-empty str, got {bucket!r}"
                 )
+            target_dts.append(_dt64_to_utc_datetime(bundle.target_hours[h_idx]))
+
+        calibrated = np.empty_like(bundle.values, dtype=np.float64)
+        pending_updates: list[
+            tuple[
+                tuple[datetime, datetime, int],
+                tuple[
+                    tuple[str, ...],
+                    int,
+                    int,
+                    int | None,
+                    np.ndarray,
+                    tuple[float, ...],
+                ],
+            ]
+        ] = []
+        for h_idx in range(horizon):
             horizon_step = h_idx + 1
             issued_sigmas: list[float] = []
 
@@ -887,8 +957,7 @@ class VCPICalibrator:
                     delta_lo=delta_lo,
                 )
 
-            target_dt = _dt64_to_utc_datetime(bundle.target_hours[h_idx])
-            pending_key = (bundle.origin_ts, target_dt, horizon_step)
+            pending_key = (bundle.origin_ts, target_dts[h_idx], horizon_step)
             pending_entry = (
                 bundle.symbols,
                 q_hi_idx,
@@ -897,14 +966,17 @@ class VCPICalibrator:
                 bundle.values[:, h_idx, :].copy(),
                 tuple(issued_sigmas),
             )
-            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+            pending_updates.append((pending_key, pending_entry))
 
-        return CalibratedBundle(
+        result = CalibratedBundle(
             forecast=bundle,
             calibrated_values=calibrated,
             policy_name=self._name,
             warmup_used=False,
         )
+        for pending_key, pending_entry in pending_updates:
+            self._pending.setdefault(pending_key, deque()).append(pending_entry)
+        return result
 
     def observe(self, outcome: SettledOutcome) -> None:
         pending_key = (outcome.origin_ts, outcome.target_hour, outcome.horizon_step)
@@ -915,9 +987,7 @@ class VCPICalibrator:
                 f"target_hour={outcome.target_hour.isoformat()}, "
                 f"horizon_step={outcome.horizon_step}; call calibrate() before observe()."
             )
-        pending_symbols, q_hi_idx, q_med_idx, q_lo_idx, raw_slice, issued_sigmas = entries.popleft()
-        if not entries:
-            del self._pending[pending_key]
+        pending_symbols, q_hi_idx, q_med_idx, q_lo_idx, raw_slice, issued_sigmas = entries[0]
 
         sym_to_pending_idx = {sym: idx for idx, sym in enumerate(pending_symbols)}
         missing = [s for s in outcome.symbols if s not in sym_to_pending_idx]
@@ -925,6 +995,10 @@ class VCPICalibrator:
             raise ValueError(
                 f"SettledOutcome symbols {missing} were not present in calibrated forecast"
             )
+
+        entries.popleft()
+        if not entries:
+            del self._pending[pending_key]
 
         h_step = outcome.horizon_step
         for out_idx, sym in enumerate(outcome.symbols):
