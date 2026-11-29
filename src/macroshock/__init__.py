@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from macroshock import calibration, forecasting, market_panel, preregister
+from macroshock import calibration, forecasting, market_panel, preregister, reporting
 
 __version__ = "0.1.0"
 
@@ -12,4 +12,5 @@ __all__ = [
     "forecasting",
     "market_panel",
     "preregister",
+    "reporting",
 ]

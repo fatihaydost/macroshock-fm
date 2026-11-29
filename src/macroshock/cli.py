@@ -19,34 +19,49 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from macroshock.calibration import (
+    ACICalibrator,
+    Calibrator,
     ECCCalibrator,
+    EvaluationReport,
     NativeCalibrator,
     OnlineCalibrationEngine,
+    VCPICalibrator,
+    evaluate,
 )
 from macroshock.forecasting import (
+    Chronos2Forecaster,
+    DenseContiguousGrid,
     EventAnchorGrid,
     ExperimentCellSpec,
     FakeForecaster,
     Forecaster,
     ForecastRun,
+    LightGBMForecaster,
     LiveOrigin,
     LogHARHoDForecaster,
+    OriginSchedule,
+    QuantileRegForecaster,
     TimesFM3Config,
     TimesFM3Forecaster,
+    TimesFM25Forecaster,
     run_rolling_forecasts,
 )
+from macroshock.forecasting.timesfm3 import _LazyTimesFM3EvaluatorBackend
 from macroshock.market_panel import (
     CME_PANEL_SPEC,
     CRYPTO_PANEL_SPEC,
     TIMESFM3_CUTOFF_UTC,
     BinanceFuturesFeed,
     BinarySpikeEncoder,
+    CovariateEncoder,
+    HoDFourierEncoder,
     MacroCalendar,
     MacroEvent,
     OHLCVFeed,
     PanelDataset,
     PanelSpec,
     ScheduleKind,
+    SignedRampEncoder,
     TargetKind,
     UnderfillPolicy,
     YahooCMEFeed,
@@ -80,17 +95,48 @@ from macroshock.preregister._crypto import (
     parse_utc_iso,
     sanitize_lock_component,
 )
+from macroshock.reporting import (
+    generate_figures,
+    load_reports_json,
+    render_markdown_tables,
+    save_reports_json,
+)
 
 FeedFactory = Callable[[str], OHLCVFeed]
 ForecasterFactory = Callable[[str], Forecaster]
 ForecasterMode = Literal["all", "timesfm3", "log_har", "fake"]
+MatrixSuite = Literal["core", "dense", "ablations", "all"]
+EncoderKind = Literal["hod", "binary", "ramp"]
+MatrixPeriod = Literal["post_cutoff", "pre_cutoff"]
 
 PANEL_CACHE_SCHEMA_VERSION: str = "1.0"
 DEFAULT_CALENDAR_PATH: Path = Path("data/macro_calendar_2024_2026.json")
 DEFAULT_CACHE_DIR: Path = Path(".cache/panels")
 DEFAULT_LOCKS_DIR: Path = Path("locks")
+DEFAULT_REPORTS_DIR: Path = Path("reports")
 DEFAULT_LIVE_TARGETS: tuple[TargetKind, ...] = ("log_rv_gk", "ilar_gk")
 DEFAULT_LIVE_CONTEXTS: tuple[int, ...] = (2048, 8192)
+DEFAULT_CORE_CONTEXTS: tuple[int, ...] = (512, 2048, 4096, 8192)
+DEFAULT_DENSE_CONTEXT: int = 2048
+DEFAULT_ABLATION_CONTEXTS: tuple[int, ...] = (2048, 8192)
+DEFAULT_MAX_CONTEXT: int = 15360
+DEFAULT_MATRIX_MAX_FFILL_BARS: int = 168
+DEFAULT_PRE_START_UTC: str = "2026-05-01T00:00:00Z"
+DEFAULT_POST_START_UTC: str = "2026-09-01T00:00:00Z"
+
+_VALID_MATRIX_FORECASTERS: frozenset[str] = frozenset(
+    {
+        "all",
+        "baselines",
+        "timesfm3",
+        "log_har",
+        "quantile_reg",
+        "lightgbm",
+        "timesfm25",
+        "chronos2",
+        "fake",
+    }
+)
 
 _TARGET_COLUMNS: tuple[TargetKind, ...] = (
     "log_rv_gk",
@@ -735,6 +781,971 @@ def _cmd_score(args: argparse.Namespace, *, clock: Clock) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class _MatrixJob:
+    """Declarative specification for one benchmark matrix cell."""
+
+    suite: Literal["core", "dense", "ablations"]
+    cell_label: str
+    panel_id: str
+    target: TargetKind
+    tier: CalendarTier
+    forecaster_key: str
+    encoder_kind: EncoderKind
+    context_len: int | None
+    schedule_kind: Literal["event_anchor", "dense"]
+    period: MatrixPeriod
+    underfill_policy: UnderfillPolicy
+    policies: tuple[str, ...]
+
+
+def _parse_forecasters_selection(raw: str) -> set[str]:
+    tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if not tokens:
+        raise ValueError("--forecasters must specify at least one forecaster key")
+    invalid = [tok for tok in tokens if tok not in _VALID_MATRIX_FORECASTERS]
+    if invalid:
+        raise ValueError(
+            f"Unsupported --forecasters value(s) {invalid}; "
+            f"expected subset of {sorted(_VALID_MATRIX_FORECASTERS)}"
+        )
+    selected: set[str] = set()
+    for tok in tokens:
+        if tok == "all":
+            selected.update({"timesfm3", "log_har", "quantile_reg", "lightgbm"})
+        elif tok == "baselines":
+            selected.update({"log_har", "quantile_reg", "lightgbm"})
+        else:
+            selected.add(tok)
+    return selected
+
+
+def _parse_horizons(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("--horizons must specify at least one positive integer")
+    horizons: list[int] = []
+    for part in parts:
+        val = int(part)
+        if val < 1:
+            raise ValueError(f"Horizon step must be >= 1, got {val}")
+        if val not in horizons:
+            horizons.append(val)
+    return tuple(horizons)
+
+
+def _earliest_origin_for_panel(
+    panel: PanelDataset,
+    *,
+    base_start_utc: datetime,
+    context_len: int | None,
+    underfill_policy: UnderfillPolicy,
+) -> datetime:
+    """Return earliest UTC origin >= base_start_utc satisfying settled-bar history."""
+    start = ensure_utc_datetime(base_start_utc, "base_start_utc")
+    n_bars = len(panel.timestamps_utc)
+    if n_bars == 0:
+        return start
+    ts_secs = np.asarray(panel.timestamps_utc, dtype="datetime64[s]").astype(np.int64)
+    min_settled = _EPOCH_UTC + timedelta(seconds=int(ts_secs[0]) + 3600)
+    if min_settled > start:
+        start = min_settled
+    if underfill_policy == "strict" and context_len is not None:
+        if n_bars < context_len:
+            raise ValueError(
+                f"Panel {panel.spec.panel_id!r} has {n_bars} bars, fewer than strict "
+                f"context_len={context_len}"
+            )
+        min_strict = _EPOCH_UTC + timedelta(seconds=int(ts_secs[context_len - 1]) + 3600)
+        if min_strict > start:
+            start = min_strict
+    return start
+
+
+def _build_encoder(encoder_kind: EncoderKind, tier: CalendarTier) -> CovariateEncoder:
+    if encoder_kind == "hod":
+        return HoDFourierEncoder()
+    families = FULL_12_FAMILIES if tier == "full_12" else TIER1_CORE_FAMILIES
+    if encoder_kind == "binary":
+        return BinarySpikeEncoder(families=families)
+    if encoder_kind == "ramp":
+        return SignedRampEncoder(families=families)
+    raise ValueError(f"Unsupported encoder_kind: {encoder_kind!r}")
+
+
+def _build_calibrator(policy: str) -> Calibrator:
+    if policy == "native":
+        return NativeCalibrator(name="native")
+    if policy == "aci":
+        return ACICalibrator(name="aci")
+    if policy == "vcpi":
+        return VCPICalibrator(name="vcpi")
+    if policy == "ecc_pure":
+        return ECCCalibrator(name="ecc_pure")
+    if policy == "ecc_warmed":
+        return ECCCalibrator(name="ecc_warmed")
+    raise ValueError(f"Unsupported calibration policy: {policy!r}")
+
+
+def _ctx_tag(context_len: int | None) -> str:
+    return f"ctx{context_len}" if context_len is not None else "expand"
+
+
+def _build_matrix_jobs(
+    *,
+    suite: MatrixSuite,
+    selected_forecasters: set[str],
+    core_contexts: tuple[int, ...],
+    dense_context: int,
+    ablation_contexts: tuple[int, ...],
+    max_context: int,
+    underfill_policy: UnderfillPolicy,
+    include_pre_cutoff: bool,
+) -> tuple[_MatrixJob, ...]:
+    jobs: list[_MatrixJob] = []
+
+    def _add(
+        *,
+        job_suite: Literal["core", "dense", "ablations"],
+        prefix: str,
+        panel_id: str,
+        target: TargetKind,
+        tier: CalendarTier,
+        fkey: str,
+        enc: EncoderKind,
+        ctx: int | None,
+        sched: Literal["event_anchor", "dense"],
+        period: MatrixPeriod,
+        uf_policy: UnderfillPolicy,
+        policies: tuple[str, ...],
+    ) -> None:
+        p_tag = "post" if period == "post_cutoff" else "pre"
+        uf_suffix = f"__{uf_policy}" if uf_policy == "truncate_and_record" else ""
+        label = (
+            f"{prefix}__{p_tag}__{panel_id}__{target}__{tier}__{fkey}__{_ctx_tag(ctx)}{uf_suffix}"
+        )
+        jobs.append(
+            _MatrixJob(
+                suite=job_suite,
+                cell_label=label,
+                panel_id=panel_id,
+                target=target,
+                tier=tier,
+                forecaster_key=fkey,
+                encoder_kind=enc,
+                context_len=ctx,
+                schedule_kind=sched,
+                period=period,
+                underfill_policy=uf_policy,
+                policies=policies,
+            )
+        )
+
+    # 1. Core Scaling Sweep (EventAnchorGrid, CME 23/5 x log_rv_gk x tier1_core)
+    if suite in ("core", "all"):
+        periods: tuple[MatrixPeriod, ...] = (
+            ("post_cutoff", "pre_cutoff") if include_pre_cutoff else ("post_cutoff",)
+        )
+        for period in periods:
+            core_policies = ("native", "ecc_pure") if period == "post_cutoff" else ("native",)
+            if "timesfm3" in selected_forecasters:
+                for fkey, enc in (
+                    ("timesfm3_t1_uni", "hod"),
+                    ("timesfm3_t2_mv_hod", "hod"),
+                    ("timesfm3_t3_mv_binary", "binary"),
+                    ("timesfm3_t4_mv_ramp", "ramp"),
+                ):
+                    for ctx in core_contexts:
+                        _add(
+                            job_suite="core",
+                            prefix="core",
+                            panel_id=CME_PANEL_SPEC.panel_id,
+                            target="log_rv_gk",
+                            tier="tier1_core",
+                            fkey=fkey,
+                            enc=cast(EncoderKind, enc),
+                            ctx=ctx,
+                            sched="event_anchor",
+                            period=period,
+                            uf_policy=underfill_policy,
+                            policies=core_policies,
+                        )
+            if "log_har" in selected_forecasters:
+                for fkey, enc in (("log_har_b0", "hod"), ("log_har_b1", "binary")):
+                    _add(
+                        job_suite="core",
+                        prefix="core",
+                        panel_id=CME_PANEL_SPEC.panel_id,
+                        target="log_rv_gk",
+                        tier="tier1_core",
+                        fkey=fkey,
+                        enc=cast(EncoderKind, enc),
+                        ctx=None,
+                        sched="event_anchor",
+                        period=period,
+                        uf_policy=underfill_policy,
+                        policies=core_policies,
+                    )
+            if "quantile_reg" in selected_forecasters:
+                _add(
+                    job_suite="core",
+                    prefix="core",
+                    panel_id=CME_PANEL_SPEC.panel_id,
+                    target="log_rv_gk",
+                    tier="tier1_core",
+                    fkey="quantile_reg",
+                    enc="binary",
+                    ctx=None,
+                    sched="event_anchor",
+                    period=period,
+                    uf_policy=underfill_policy,
+                    policies=core_policies,
+                )
+            if "lightgbm" in selected_forecasters:
+                _add(
+                    job_suite="core",
+                    prefix="core",
+                    panel_id=CME_PANEL_SPEC.panel_id,
+                    target="log_rv_gk",
+                    tier="tier1_core",
+                    fkey="lightgbm",
+                    enc="binary",
+                    ctx=None,
+                    sched="event_anchor",
+                    period=period,
+                    uf_policy=underfill_policy,
+                    policies=core_policies,
+                )
+            if "timesfm25" in selected_forecasters:
+                for ctx in core_contexts:
+                    _add(
+                        job_suite="core",
+                        prefix="core",
+                        panel_id=CME_PANEL_SPEC.panel_id,
+                        target="log_rv_gk",
+                        tier="tier1_core",
+                        fkey="timesfm25",
+                        enc="hod",
+                        ctx=ctx,
+                        sched="event_anchor",
+                        period=period,
+                        uf_policy=underfill_policy,
+                        policies=core_policies,
+                    )
+            if "chronos2" in selected_forecasters:
+                for ctx in core_contexts:
+                    if ctx <= 8192:
+                        _add(
+                            job_suite="core",
+                            prefix="core",
+                            panel_id=CME_PANEL_SPEC.panel_id,
+                            target="log_rv_gk",
+                            tier="tier1_core",
+                            fkey="chronos2",
+                            enc="hod",
+                            ctx=ctx,
+                            sched="event_anchor",
+                            period=period,
+                            uf_policy=underfill_policy,
+                            policies=core_policies,
+                        )
+            if "fake" in selected_forecasters:
+                for fkey, enc in (
+                    ("fake_t2_hod", "hod"),
+                    ("fake_t3_binary", "binary"),
+                    ("fake_t4_ramp", "ramp"),
+                ):
+                    for ctx in core_contexts:
+                        _add(
+                            job_suite="core",
+                            prefix="core",
+                            panel_id=CME_PANEL_SPEC.panel_id,
+                            target="log_rv_gk",
+                            tier="tier1_core",
+                            fkey=fkey,
+                            enc=cast(EncoderKind, enc),
+                            ctx=ctx,
+                            sched="event_anchor",
+                            period=period,
+                            uf_policy=underfill_policy,
+                            policies=core_policies,
+                        )
+
+    # 2. Dense Contiguous Calibration Strip (DenseContiguousGrid post-cutoff CME log_rv_gk @ 2048)
+    if suite in ("dense", "all"):
+        dense_policies: tuple[str, ...] = (
+            ("native", "aci", "vcpi", "ecc_pure", "ecc_warmed")
+            if include_pre_cutoff
+            else ("native", "aci", "vcpi", "ecc_pure")
+        )
+        if "timesfm3" in selected_forecasters:
+            _add(
+                job_suite="dense",
+                prefix="dense",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="tier1_core",
+                fkey="timesfm3_t3_mv_binary",
+                enc="binary",
+                ctx=dense_context,
+                sched="dense",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=dense_policies,
+            )
+        if "log_har" in selected_forecasters:
+            _add(
+                job_suite="dense",
+                prefix="dense",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="tier1_core",
+                fkey="log_har_b1",
+                enc="binary",
+                ctx=None,
+                sched="dense",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=dense_policies,
+            )
+        if "lightgbm" in selected_forecasters:
+            _add(
+                job_suite="dense",
+                prefix="dense",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="tier1_core",
+                fkey="lightgbm_dense",
+                enc="binary",
+                ctx=None,
+                sched="dense",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=dense_policies,
+            )
+        if "fake" in selected_forecasters:
+            _add(
+                job_suite="dense",
+                prefix="dense",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="tier1_core",
+                fkey="fake_t3_binary",
+                enc="binary",
+                ctx=dense_context,
+                sched="dense",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=dense_policies,
+            )
+
+    # 3. Targeted One-Factor Ablations (EventAnchorGrid post-cutoff)
+    if suite in ("ablations", "all"):
+        abl_policies = ("native", "ecc_pure")
+        crypto_ctxs = tuple(dict.fromkeys((*ablation_contexts, max_context)))
+
+        # (a) ilar_gk on CME 23/5
+        if "timesfm3" in selected_forecasters:
+            for fkey, enc in (
+                ("timesfm3_t2_mv_hod", "hod"),
+                ("timesfm3_t3_mv_binary", "binary"),
+                ("timesfm3_t4_mv_ramp", "ramp"),
+            ):
+                for ctx in ablation_contexts:
+                    _add(
+                        job_suite="ablations",
+                        prefix="ablation_ilar",
+                        panel_id=CME_PANEL_SPEC.panel_id,
+                        target="ilar_gk",
+                        tier="tier1_core",
+                        fkey=fkey,
+                        enc=cast(EncoderKind, enc),
+                        ctx=ctx,
+                        sched="event_anchor",
+                        period="post_cutoff",
+                        uf_policy=underfill_policy,
+                        policies=abl_policies,
+                    )
+        if "log_har" in selected_forecasters:
+            _add(
+                job_suite="ablations",
+                prefix="ablation_ilar",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="ilar_gk",
+                tier="tier1_core",
+                fkey="log_har_b1",
+                enc="binary",
+                ctx=None,
+                sched="event_anchor",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=abl_policies,
+            )
+        if "fake" in selected_forecasters:
+            for ctx in ablation_contexts:
+                _add(
+                    job_suite="ablations",
+                    prefix="ablation_ilar",
+                    panel_id=CME_PANEL_SPEC.panel_id,
+                    target="ilar_gk",
+                    tier="tier1_core",
+                    fkey="fake_t3_binary",
+                    enc="binary",
+                    ctx=ctx,
+                    sched="event_anchor",
+                    period="post_cutoff",
+                    uf_policy=underfill_policy,
+                    policies=abl_policies,
+                )
+
+        # (b) log_rv_parkinson sensitivity parity on CME 23/5
+        if "timesfm3" in selected_forecasters:
+            for ctx in ablation_contexts:
+                _add(
+                    job_suite="ablations",
+                    prefix="ablation_parkinson",
+                    panel_id=CME_PANEL_SPEC.panel_id,
+                    target="log_rv_parkinson",
+                    tier="tier1_core",
+                    fkey="timesfm3_t3_mv_binary",
+                    enc="binary",
+                    ctx=ctx,
+                    sched="event_anchor",
+                    period="post_cutoff",
+                    uf_policy=underfill_policy,
+                    policies=abl_policies,
+                )
+        if "log_har" in selected_forecasters:
+            _add(
+                job_suite="ablations",
+                prefix="ablation_parkinson",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_parkinson",
+                tier="tier1_core",
+                fkey="log_har_b1",
+                enc="binary",
+                ctx=None,
+                sched="event_anchor",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=abl_policies,
+            )
+        if "fake" in selected_forecasters:
+            for ctx in ablation_contexts:
+                _add(
+                    job_suite="ablations",
+                    prefix="ablation_parkinson",
+                    panel_id=CME_PANEL_SPEC.panel_id,
+                    target="log_rv_parkinson",
+                    tier="tier1_core",
+                    fkey="fake_t3_binary",
+                    enc="binary",
+                    ctx=ctx,
+                    sched="event_anchor",
+                    period="post_cutoff",
+                    uf_policy=underfill_policy,
+                    policies=abl_policies,
+                )
+
+        # (c) full_12 vs tier1_core on CME 23/5
+        if "timesfm3" in selected_forecasters:
+            for fkey, enc in (
+                ("timesfm3_t3_mv_binary", "binary"),
+                ("timesfm3_t4_mv_ramp", "ramp"),
+            ):
+                for ctx in ablation_contexts:
+                    _add(
+                        job_suite="ablations",
+                        prefix="ablation_full12",
+                        panel_id=CME_PANEL_SPEC.panel_id,
+                        target="log_rv_gk",
+                        tier="full_12",
+                        fkey=fkey,
+                        enc=cast(EncoderKind, enc),
+                        ctx=ctx,
+                        sched="event_anchor",
+                        period="post_cutoff",
+                        uf_policy=underfill_policy,
+                        policies=abl_policies,
+                    )
+        if "log_har" in selected_forecasters:
+            _add(
+                job_suite="ablations",
+                prefix="ablation_full12",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="full_12",
+                fkey="log_har_b1",
+                enc="binary",
+                ctx=None,
+                sched="event_anchor",
+                period="post_cutoff",
+                uf_policy=underfill_policy,
+                policies=abl_policies,
+            )
+        if "fake" in selected_forecasters:
+            for ctx in ablation_contexts:
+                _add(
+                    job_suite="ablations",
+                    prefix="ablation_full12",
+                    panel_id=CME_PANEL_SPEC.panel_id,
+                    target="log_rv_gk",
+                    tier="full_12",
+                    fkey="fake_t3_binary",
+                    enc="binary",
+                    ctx=ctx,
+                    sched="event_anchor",
+                    period="post_cutoff",
+                    uf_policy=underfill_policy,
+                    policies=abl_policies,
+                )
+
+        # (d) Crypto 24/7 (log_rv_gk & ilar_gk, including strict ctx=15360)
+        for crypto_target in ("log_rv_gk", "ilar_gk"):
+            tgt = cast(TargetKind, crypto_target)
+            if "timesfm3" in selected_forecasters:
+                for ctx in crypto_ctxs:
+                    _add(
+                        job_suite="ablations",
+                        prefix="ablation_crypto",
+                        panel_id=CRYPTO_PANEL_SPEC.panel_id,
+                        target=tgt,
+                        tier="tier1_core",
+                        fkey="timesfm3_t3_mv_binary",
+                        enc="binary",
+                        ctx=ctx,
+                        sched="event_anchor",
+                        period="post_cutoff",
+                        uf_policy=underfill_policy,
+                        policies=abl_policies,
+                    )
+            if "log_har" in selected_forecasters:
+                _add(
+                    job_suite="ablations",
+                    prefix="ablation_crypto",
+                    panel_id=CRYPTO_PANEL_SPEC.panel_id,
+                    target=tgt,
+                    tier="tier1_core",
+                    fkey="log_har_b1",
+                    enc="binary",
+                    ctx=None,
+                    sched="event_anchor",
+                    period="post_cutoff",
+                    uf_policy=underfill_policy,
+                    policies=abl_policies,
+                )
+            if "fake" in selected_forecasters:
+                for ctx in crypto_ctxs:
+                    _add(
+                        job_suite="ablations",
+                        prefix="ablation_crypto",
+                        panel_id=CRYPTO_PANEL_SPEC.panel_id,
+                        target=tgt,
+                        tier="tier1_core",
+                        fkey="fake_t3_binary",
+                        enc="binary",
+                        ctx=ctx,
+                        sched="event_anchor",
+                        period="post_cutoff",
+                        uf_policy=underfill_policy,
+                        policies=abl_policies,
+                    )
+
+        # (e) Explicit truncate_and_record max-history ctx=15360 probe on CME 23/5
+        if "timesfm3" in selected_forecasters:
+            _add(
+                job_suite="ablations",
+                prefix="ablation_cme_maxhist",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="tier1_core",
+                fkey="timesfm3_t3_mv_binary",
+                enc="binary",
+                ctx=max_context,
+                sched="event_anchor",
+                period="post_cutoff",
+                uf_policy="truncate_and_record",
+                policies=abl_policies,
+            )
+        if "fake" in selected_forecasters:
+            _add(
+                job_suite="ablations",
+                prefix="ablation_cme_maxhist",
+                panel_id=CME_PANEL_SPEC.panel_id,
+                target="log_rv_gk",
+                tier="tier1_core",
+                fkey="fake_t3_binary",
+                enc="binary",
+                ctx=max_context,
+                sched="event_anchor",
+                period="post_cutoff",
+                uf_policy="truncate_and_record",
+                policies=abl_policies,
+            )
+
+    return tuple(jobs)
+
+
+def _instantiate_matrix_forecaster(
+    key: str,
+    *,
+    model_id: str,
+    horizon: int,
+    shared_timesfm3_backend: list[_LazyTimesFM3EvaluatorBackend | None],
+    forecaster_factory: ForecasterFactory | None,
+) -> Forecaster:
+    if forecaster_factory is not None:
+        return forecaster_factory(key)
+
+    if key.startswith("timesfm3_"):
+        multivariate = key != "timesfm3_t1_uni"
+        cfg = TimesFM3Config(model_id=model_id, multivariate=multivariate, horizon=horizon)
+        if shared_timesfm3_backend[0] is None:
+            shared_timesfm3_backend[0] = _LazyTimesFM3EvaluatorBackend(cfg)
+        return TimesFM3Forecaster(cfg, model_backend=shared_timesfm3_backend[0], name=key)
+    if key == "log_har_b0":
+        return LogHARHoDForecaster(use_calendar=False, alpha=1.0, name="log_har_hod")
+    if key == "log_har_b1":
+        return LogHARHoDForecaster(use_calendar=True, alpha=1.0, name="log_har_hod_cal")
+    if key == "quantile_reg":
+        return QuantileRegForecaster(use_calendar=True, refit_every_n_bars=1)
+    if key == "lightgbm":
+        return LightGBMForecaster(use_calendar=True, refit_every_n_bars=1)
+    if key == "lightgbm_dense":
+        return LightGBMForecaster(
+            use_calendar=True,
+            refit_every_n_bars=24,
+            name="lgbm_quantile_cal_r24",
+        )
+    if key == "timesfm25":
+        return TimesFM25Forecaster(name="timesfm25")
+    if key == "chronos2":
+        return Chronos2Forecaster(name="chronos2")
+    if key.startswith("fake_"):
+        return FakeForecaster(name=key, license_tag="APACHE_2_0")
+    raise ValueError(f"Unsupported matrix forecaster key: {key!r}")
+
+
+def _make_schedule(
+    job: _MatrixJob,
+    *,
+    start_utc: datetime,
+    end_utc: datetime,
+    calm_sample_size: int,
+    seed: int,
+) -> OriginSchedule:
+    if job.schedule_kind == "dense":
+        return DenseContiguousGrid(start_utc=start_utc, end_utc=end_utc)
+    return EventAnchorGrid(
+        start_utc=start_utc,
+        end_utc=end_utc,
+        calm_sample_size=calm_sample_size,
+        seed=seed,
+    )
+
+
+def _cmd_run_matrix(
+    args: argparse.Namespace,
+    *,
+    forecaster_factory: ForecasterFactory | None = None,
+) -> int:
+    suite = cast(MatrixSuite, args.suite)
+    selected_forecasters = _parse_forecasters_selection(args.forecasters)
+    horizons = _parse_horizons(args.horizons)
+    max_horizon = max(4, max(horizons))
+    underfill_policy = cast(UnderfillPolicy, args.underfill_policy)
+    max_ffill_bars = int(args.max_ffill_bars)
+    if max_ffill_bars < 0:
+        raise ValueError(f"--max-ffill-bars must be >= 0, got {max_ffill_bars}")
+    calm_sample_size = int(args.calm_sample_size)
+    if calm_sample_size < 0:
+        raise ValueError(f"--calm-sample-size must be >= 0, got {calm_sample_size}")
+    seed = int(args.seed)
+
+    if args.contexts is not None:
+        override_ctxs = _parse_contexts(args.contexts)
+        core_contexts = override_ctxs
+        dense_context = override_ctxs[0]
+        ablation_contexts = override_ctxs
+    else:
+        core_contexts = DEFAULT_CORE_CONTEXTS
+        dense_context = DEFAULT_DENSE_CONTEXT
+        ablation_contexts = DEFAULT_ABLATION_CONTEXTS
+
+    max_context = int(args.max_context)
+    if max_context < 1:
+        raise ValueError(f"--max-context must be >= 1, got {max_context}")
+
+    post_start = parse_utc_iso(args.post_start, "--post-start")
+    if post_start < TIMESFM3_CUTOFF_UTC:
+        raise ValueError(
+            f"--post-start ({format_utc_iso(post_start)}) must be >= "
+            f"{format_utc_iso(TIMESFM3_CUTOFF_UTC)} (ADR-0003 strict post-cutoff quarantine)"
+        )
+    pre_start = parse_utc_iso(args.pre_start, "--pre-start")
+    if args.include_pre_cutoff and pre_start >= TIMESFM3_CUTOFF_UTC:
+        raise ValueError(
+            f"--pre-start ({format_utc_iso(pre_start)}) must be strictly before "
+            f"{format_utc_iso(TIMESFM3_CUTOFF_UTC)}"
+        )
+
+    jobs = _build_matrix_jobs(
+        suite=suite,
+        selected_forecasters=selected_forecasters,
+        core_contexts=core_contexts,
+        dense_context=dense_context,
+        ablation_contexts=ablation_contexts,
+        max_context=max_context,
+        underfill_policy=underfill_policy,
+        include_pre_cutoff=bool(args.include_pre_cutoff),
+    )
+
+    if args.dry_run:
+        print(
+            f"[DRY-RUN] suite={suite} forecasters={sorted(selected_forecasters)} "
+            f"horizons={list(horizons)} max_ffill_bars={max_ffill_bars} "
+            f"include_pre_cutoff={bool(args.include_pre_cutoff)} "
+            f"output_dir={args.output_dir}"
+        )
+        total_reports = 0
+        for idx, job in enumerate(jobs, start=1):
+            total_reports += len(job.policies) * len(horizons)
+            print(
+                f"  cell[{idx:03d}] {job.suite:9s} | {job.period:11s} | {job.panel_id:11s} | "
+                f"{job.target:16s} | {job.tier:10s} | {job.forecaster_key:22s} | "
+                f"{_ctx_tag(job.context_len):8s} | {job.underfill_policy:19s} | "
+                f"{job.schedule_kind:12s} | policies={','.join(job.policies)}"
+            )
+        print(
+            f"[DRY-RUN] Total planned cells: {len(jobs)}, "
+            f"total reports: {total_reports} (no files written)"
+        )
+        return 0
+
+    if not jobs:
+        raise ValueError(
+            f"No matrix cells matched --suite {suite!r} with --forecasters {args.forecasters!r}"
+        )
+
+    cache_dir = Path(args.cache_dir)
+    calendar_path = Path(args.calendar)
+    output_dir = Path(args.output_dir)
+    checkpoint_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else None
+
+    loaded_panels: dict[str, PanelDataset] = {
+        pid: load_panel_cache(cache_dir, pid)
+        for pid in sorted({job.panel_id for job in jobs})
+    }
+    loaded_calendars: dict[CalendarTier, MacroCalendar] = {
+        tier: load_calendar(calendar_path, tier=tier)
+        for tier in sorted({job.tier for job in jobs})
+    }
+
+    if args.end is not None:
+        global_end_utc = parse_utc_iso(args.end, "--end")
+    else:
+        latest_secs = [
+            int(np.asarray(p.timestamps_utc, dtype="datetime64[s]").astype(np.int64)[-1]) + 3600
+            for p in loaded_panels.values()
+            if len(p.timestamps_utc) > 0
+        ]
+        if not latest_secs:
+            raise ValueError("Loaded panel cache(s) contain 0 bars; cannot infer --end")
+        global_end_utc = _EPOCH_UTC + timedelta(seconds=max(latest_secs))
+
+    # Compute common strict start origin for Core Scaling Sweep per period so all context
+    # lengths and expanding baselines score the exact same origin set.
+    core_common_start: dict[MatrixPeriod, datetime] = {}
+    for period in ("post_cutoff", "pre_cutoff"):
+        period_core_jobs = [j for j in jobs if j.suite == "core" and j.period == period]
+        if not period_core_jobs:
+            continue
+        cme_panel = loaded_panels[CME_PANEL_SPEC.panel_id]
+        base_start = post_start if period == "post_cutoff" else pre_start
+        strict_ctxs = [
+            j.context_len
+            for j in period_core_jobs
+            if j.context_len is not None and j.underfill_policy == "strict"
+        ]
+        max_core_ctx = max(strict_ctxs) if strict_ctxs else None
+        core_common_start[period] = _earliest_origin_for_panel(
+            cme_panel,
+            base_start_utc=base_start,
+            context_len=max_core_ctx,
+            underfill_policy="strict" if max_core_ctx is not None else underfill_policy,
+        )
+
+    forecasters_cache: dict[str, Forecaster] = {}
+    shared_timesfm3_backend: list[_LazyTimesFM3EvaluatorBackend | None] = [None]
+    reports: dict[str, EvaluationReport] = {}
+
+    for job in jobs:
+        forecaster = forecasters_cache.get(job.forecaster_key)
+        if forecaster is None:
+            forecaster = _instantiate_matrix_forecaster(
+                job.forecaster_key,
+                model_id=args.model_id,
+                horizon=max_horizon,
+                shared_timesfm3_backend=shared_timesfm3_backend,
+                forecaster_factory=forecaster_factory,
+            )
+            forecasters_cache[job.forecaster_key] = forecaster
+
+        panel = loaded_panels[job.panel_id]
+        calendar = loaded_calendars[job.tier]
+        encoder = _build_encoder(job.encoder_kind, job.tier)
+
+        cell_spec = ExperimentCellSpec(
+            panel_id=job.panel_id,
+            target=job.target,
+            context_len=job.context_len,
+            horizon=max_horizon,
+            encoder=encoder,
+            underfill_policy=job.underfill_policy,
+            max_ffill_bars=max_ffill_bars,
+        )
+
+        if job.suite == "core":
+            eff_start = core_common_start[job.period]
+        else:
+            base_start = post_start if job.period == "post_cutoff" else pre_start
+            eff_start = _earliest_origin_for_panel(
+                panel,
+                base_start_utc=base_start,
+                context_len=job.context_len,
+                underfill_policy=job.underfill_policy,
+            )
+
+        eff_end = TIMESFM3_CUTOFF_UTC if job.period == "pre_cutoff" else global_end_utc
+        if eff_end <= eff_start:
+            raise ValueError(
+                f"Matrix cell {job.cell_label!r} has empty origin window "
+                f"[{format_utc_iso(eff_start)}, {format_utc_iso(eff_end)})"
+            )
+
+        schedule = _make_schedule(
+            job,
+            start_utc=eff_start,
+            end_utc=eff_end,
+            calm_sample_size=calm_sample_size,
+            seed=seed,
+        )
+        forecast_run = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=forecaster,
+            spec=cell_spec,
+            schedule=schedule,
+            checkpoint_dir=checkpoint_dir,
+        )
+
+        warmup_run: ForecastRun | None = None
+        if "ecc_warmed" in job.policies:
+            pre_eff_start = _earliest_origin_for_panel(
+                panel,
+                base_start_utc=pre_start,
+                context_len=job.context_len,
+                underfill_policy=job.underfill_policy,
+            )
+            if TIMESFM3_CUTOFF_UTC > pre_eff_start:
+                warmup_schedule = _make_schedule(
+                    job,
+                    start_utc=pre_eff_start,
+                    end_utc=TIMESFM3_CUTOFF_UTC,
+                    calm_sample_size=calm_sample_size,
+                    seed=seed,
+                )
+                warmup_run = run_rolling_forecasts(
+                    panel,
+                    calendar=calendar,
+                    forecaster=forecaster,
+                    spec=cell_spec,
+                    schedule=warmup_schedule,
+                    checkpoint_dir=checkpoint_dir,
+                )
+
+        for policy in job.policies:
+            calibrator = _build_calibrator(policy)
+            if policy == "ecc_warmed":
+                pre_bundles = () if warmup_run is None else warmup_run.bundles
+                combined_run = ForecastRun(
+                    cell_id=forecast_run.cell_id,
+                    spec=cell_spec,
+                    forecaster_name=forecaster.name,
+                    license_tag=forecaster.license_tag,
+                    bundles=pre_bundles + forecast_run.bundles,
+                )
+                cal_run = OnlineCalibrationEngine.run(
+                    combined_run,
+                    panel=panel,
+                    calendar=calendar,
+                    calibrator=calibrator,
+                    warmup_before_utc=TIMESFM3_CUTOFF_UTC,
+                )
+            else:
+                cal_run = OnlineCalibrationEngine.run(
+                    forecast_run,
+                    panel=panel,
+                    calendar=calendar,
+                    calibrator=calibrator,
+                    warmup_before_utc=None,
+                )
+
+            for h_step in horizons:
+                report_key = f"{job.cell_label}__{policy}__h{h_step}"
+                reports[report_key] = evaluate(
+                    cal_run,
+                    panel=panel,
+                    calendar=calendar,
+                    horizon_step=h_step,
+                    allow_mixed_regimes=False,
+                )
+
+    metadata: dict[str, Any] = {
+        "suite": suite,
+        "forecasters": sorted(selected_forecasters),
+        "horizons": list(horizons),
+        "core_contexts": list(core_contexts),
+        "dense_context": dense_context,
+        "ablation_contexts": list(ablation_contexts),
+        "max_context": max_context,
+        "max_ffill_bars": max_ffill_bars,
+        "underfill_policy": underfill_policy,
+        "include_pre_cutoff": bool(args.include_pre_cutoff),
+        "pre_start_utc": format_utc_iso(pre_start),
+        "post_start_utc": format_utc_iso(post_start),
+        "end_utc": format_utc_iso(global_end_utc),
+        "calm_sample_size": calm_sample_size,
+        "seed": seed,
+    }
+    reports_path = save_reports_json(
+        reports,
+        output_dir / "reports.json",
+        metadata=metadata,
+    )
+    print(f"Saved {len(reports)} evaluation report(s) -> {reports_path}")
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    input_path = Path(args.input)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    reports = load_reports_json(input_path)
+    md_text = render_markdown_tables(reports)
+    summary_path = output_dir / "summary.md"
+    atomic_write_bytes_replace(summary_path, md_text.encode("utf-8"))
+    print(f"Rendered Markdown summary ({len(reports)} report(s)) -> {summary_path}")
+
+    if not args.no_figures:
+        fig_paths = generate_figures(reports, output_dir=output_dir, dpi=int(args.dpi))
+        for path in fig_paths:
+            print(f"Generated figure -> {path}")
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level MacroShock-FM CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -933,6 +1944,147 @@ def build_parser() -> argparse.ArgumentParser:
         help="In --locks-dir mode, skip locks whose target bar has not yet settled.",
     )
 
+    p_matrix = sub.add_parser(
+        "run-matrix",
+        help="Execute Spec §6 benchmark matrix suites (core, dense, ablations) into reports.json.",
+    )
+    p_matrix.add_argument(
+        "--suite",
+        default="all",
+        choices=("core", "dense", "ablations", "all"),
+        help="Benchmark suite to run (default: all = core + dense + ablations).",
+    )
+    p_matrix.add_argument(
+        "--forecasters",
+        default="all",
+        help=(
+            "Comma-separated forecaster keys: all, baselines, timesfm3, log_har, quantile_reg, "
+            "lightgbm, timesfm25, chronos2, fake (default: all)."
+        ),
+    )
+    p_matrix.add_argument(
+        "--contexts",
+        default=None,
+        help="Optional comma-separated context-length override (default: Spec §6 contexts).",
+    )
+    p_matrix.add_argument(
+        "--max-context",
+        type=int,
+        default=DEFAULT_MAX_CONTEXT,
+        help="Max-history context probe length for Crypto strict & CME truncate probes (15360).",
+    )
+    p_matrix.add_argument(
+        "--horizons",
+        default="1,2",
+        help="Comma-separated evaluation horizons (default: 1,2 for h=1 benchmark & h=2 parity).",
+    )
+    p_matrix.add_argument(
+        "--calendar",
+        type=Path,
+        default=DEFAULT_CALENDAR_PATH,
+        help="Path to official macro calendar JSON.",
+    )
+    p_matrix.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help="Local Parquet cache directory (default: .cache/panels).",
+    )
+    p_matrix.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for resumable chunked forecast checkpoints.",
+    )
+    p_matrix.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_REPORTS_DIR,
+        help="Directory where reports.json is written (default: reports).",
+    )
+    p_matrix.add_argument(
+        "--model-id",
+        default="google/timesfm-3.0-pytorch",
+        help="External Hugging Face model ID for TimesFM 3.0.",
+    )
+    p_matrix.add_argument(
+        "--max-ffill-bars",
+        type=int,
+        default=DEFAULT_MATRIX_MAX_FFILL_BARS,
+        help="Causal forward-fill gap cap inside past_targets (default: 168 for Yahoo CME).",
+    )
+    p_matrix.add_argument(
+        "--underfill-policy",
+        default="strict",
+        choices=("strict", "truncate_and_record"),
+        help="Context underfill policy for standard cells (default: strict).",
+    )
+    p_matrix.add_argument(
+        "--pre-start",
+        default=DEFAULT_PRE_START_UTC,
+        help="Pre-cutoff diagnostic window start UTC ISO-8601 (default: 2026-05-01T00:00:00Z).",
+    )
+    p_matrix.add_argument(
+        "--post-start",
+        default=DEFAULT_POST_START_UTC,
+        help="Strict post-cutoff start UTC ISO-8601 (default: 2026-09-01T00:00:00Z).",
+    )
+    p_matrix.add_argument(
+        "--end",
+        default=None,
+        help="End UTC ISO-8601 timestamp (default: inferred from cached panel end).",
+    )
+    p_matrix.add_argument(
+        "--include-pre-cutoff",
+        action="store_true",
+        help="Include pre-cutoff (< 2026-09-01 UTC) diagnostic cells and ECC-Warmed sensitivity.",
+    )
+    p_matrix.add_argument(
+        "--calm-sample-size",
+        type=int,
+        default=80,
+        help="Calm anchor count for EventAnchorGrid cells (default: 80).",
+    )
+    p_matrix.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic seed for EventAnchorGrid calm control sampling (default: 42).",
+    )
+    p_matrix.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate arguments and print planned matrix cells without running models or writing.",
+    )
+
+    p_report = sub.add_parser(
+        "report",
+        help="Render regime-quarantined Markdown tables and 4 PNG figures from reports.json.",
+    )
+    p_report.add_argument(
+        "--input",
+        type=Path,
+        default=DEFAULT_REPORTS_DIR / "reports.json",
+        help="Path to saved reports.json produced by `macroshock run-matrix`.",
+    )
+    p_report.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_REPORTS_DIR,
+        help="Directory where summary.md and PNG figures are written (default: reports).",
+    )
+    p_report.add_argument(
+        "--dpi",
+        type=int,
+        default=150,
+        help="Output PNG resolution in DPI (default: 150).",
+    )
+    p_report.add_argument(
+        "--no-figures",
+        action="store_true",
+        help="Render summary.md only and skip PNG figure generation.",
+    )
+
     return parser
 
 
@@ -956,6 +2108,10 @@ def main(
             return _cmd_seal(args, clock=clock, forecaster_factory=forecaster_factory)
         if args.command == "score":
             return _cmd_score(args, clock=clock)
+        if args.command == "run-matrix":
+            return _cmd_run_matrix(args, forecaster_factory=forecaster_factory)
+        if args.command == "report":
+            return _cmd_report(args)
         raise ValueError(f"Unknown command: {args.command!r}")
     except (
         LateSealError,
@@ -965,6 +2121,7 @@ def main(
         TamperedLockError,
         UnsettledTargetError,
         FileNotFoundError,
+        ImportError,
         ValueError,
         RuntimeError,
     ) as exc:
