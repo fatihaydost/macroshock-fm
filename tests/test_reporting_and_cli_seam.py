@@ -33,6 +33,10 @@ from macroshock.reporting import (
     load_reports_json,
     render_markdown_tables,
     save_reports_json,
+    select_binary_vs_ramp_entries,
+    select_calibration_tradeoff_entries,
+    select_context_scaling_series,
+    select_negative_control_entries,
 )
 
 PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
@@ -545,6 +549,13 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
     assert "ecc_warmed" in dry_stdout
     assert not dry_out.exists()
 
+    # All <= 8192 cells must be scheduled strictly before any ctx15360 max-context probe
+    cell_lines = [line for line in dry_stdout.splitlines() if "cell[" in line]
+    idx_15360 = [i for i, ln in enumerate(cell_lines) if "ctx15360" in ln]
+    idx_non_15360 = [i for i, ln in enumerate(cell_lines) if "ctx15360" not in ln]
+    assert idx_15360 and idx_non_15360
+    assert max(idx_non_15360) < min(idx_15360)
+
     # 2. ImportError in CLI exits cleanly with exit code 1 and concise stderr message
     def _failing_factory(_key: str) -> object:
         raise ImportError("optional timesfm extra missing")
@@ -737,3 +748,287 @@ def test_cli_run_matrix_dry_run_and_offline_fake_report(
         fig_path = rendered_dir / fig_name
         assert fig_path.exists()
         assert fig_path.read_bytes()[:8] == PNG_MAGIC
+
+
+def test_figure_selection_apples_to_apples_on_multi_suite_reports() -> None:
+    """Asserts matched primary-slice selection across all 4 plots on full multi-suite reports."""
+    reports: dict[str, EvaluationReport] = {}
+
+    # Core CME log_rv_gk tier1_core h=1 & h=2 across T1..T4 @ 512, 2048, 8192 (Native & ECC-Pure)
+    for h_step in (1, 2):
+        for fkey in (
+            "timesfm3_t1_uni",
+            "timesfm3_t2_mv_hod",
+            "timesfm3_t3_mv_binary",
+            "timesfm3_t4_mv_ramp",
+        ):
+            for ctx in (512, 2048, 8192):
+                for pol in ("native", "ecc_pure"):
+                    key = (
+                        f"core__post__cme_23x5__log_rv_gk__tier1_core__{fkey}"
+                        f"__ctx{ctx}__{pol}__h{h_step}"
+                    )
+                    reports[key] = _make_report(
+                        panel_id="cme_23x5",
+                        target_kind="log_rv_gk",
+                        forecaster_name=fkey,
+                        policy_name=pol,
+                        horizon_step=h_step,
+                        shock_pb=0.25 if "t3" in fkey else 0.45,
+                        shock_cov=0.80 if "t3" in fkey else 0.55,
+                    )
+
+        # Supervised baselines in core (note: log_har_hod_cal contains "hod"!)
+        for fkey in ("log_har_hod", "log_har_hod_cal", "lgbm_quantile_cal"):
+            key = (
+                f"core__post__cme_23x5__log_rv_gk__tier1_core__{fkey}__expand__native__h{h_step}"
+            )
+            reports[key] = _make_report(
+                panel_id="cme_23x5",
+                target_kind="log_rv_gk",
+                forecaster_name=fkey,
+                policy_name="native",
+                horizon_step=h_step,
+                shock_pb=0.27,
+                shock_cov=0.66,
+            )
+
+    # Dense calibration strip (cme_23x5 log_rv_gk h=1) across 5 policies
+    for pol, warmup in (
+        ("native", None),
+        ("aci", None),
+        ("vcpi", None),
+        ("ecc_pure", None),
+        ("ecc_warmed", TIMESFM3_CUTOFF_UTC),
+    ):
+        key = (
+            f"dense__post__cme_23x5__log_rv_gk__tier1_core__timesfm3_t3_mv_binary"
+            f"__ctx2048__{pol}__h1"
+        )
+        reports[key] = _make_report(
+            panel_id="cme_23x5",
+            target_kind="log_rv_gk",
+            forecaster_name="timesfm3_t3_mv_binary",
+            policy_name=pol,
+            warmup_before_utc=warmup,
+            horizon_step=1,
+            shock_cov=0.90 if pol.startswith("ecc") else 0.72,
+        )
+
+    # Ablations that must NOT contaminate core scaling, binary_vs_ramp, dense, or heatmap top-6
+    for fkey in ("timesfm3_t2_mv_hod", "timesfm3_t3_mv_binary", "timesfm3_t4_mv_ramp"):
+        for ctx in (2048, 8192):
+            key = (
+                f"ablation_ilar__post__cme_23x5__ilar_gk__tier1_core__{fkey}"
+                f"__ctx{ctx}__native__h1"
+            )
+            reports[key] = _make_report(
+                panel_id="cme_23x5",
+                target_kind="ilar_gk",
+                forecaster_name=fkey,
+                policy_name="native",
+                horizon_step=1,
+                shock_pb=0.12,
+                shock_cov=0.64,
+            )
+
+    for fkey in ("timesfm3_t3_mv_binary", "timesfm3_t4_mv_ramp"):
+        key = (
+            f"ablation_full12__post__cme_23x5__log_rv_gk__full_12__{fkey}"
+            "__ctx8192__native__h1"
+        )
+        reports[key] = _make_report(
+            panel_id="cme_23x5",
+            target_kind="log_rv_gk",
+            forecaster_name=fkey,
+            policy_name="native",
+            horizon_step=1,
+            shock_pb=0.99,  # Sentinel that must never overwrite core ctx=8192
+            shock_cov=0.10,
+        )
+
+    reports[
+        "ablation_crypto__post__crypto_24x7__log_rv_gk__tier1_core__"
+        "timesfm3_t3_mv_binary__ctx15360__native__h1"
+    ] = _make_report(
+        panel_id="crypto_24x7",
+        target_kind="log_rv_gk",
+        forecaster_name="timesfm3_t3_mv_binary",
+        policy_name="native",
+        horizon_step=1,
+        include_neg_controls=False,
+    )
+
+    reports[
+        "ablation_cme_maxhist__post__cme_23x5__log_rv_gk__tier1_core__"
+        "timesfm3_t3_mv_binary__ctx15360__truncate_and_record__native__h1"
+    ] = _make_report(
+        panel_id="cme_23x5",
+        target_kind="log_rv_gk",
+        forecaster_name="timesfm3_t3_mv_binary",
+        policy_name="native",
+        horizon_step=1,
+        shock_pb=0.95,
+        shock_cov=0.15,
+    )
+
+    entries = list(reports.items())
+
+    # 1. Context scaling: T3 and T4 MUST be present on matched core log_rv_gk strict h=1
+    selected_series, _ = select_context_scaling_series(entries)
+    series_forecasters = {
+        pts[0][2].forecaster_name for _lbl, pts in selected_series if pts
+    }
+    assert {
+        "timesfm3_t3_mv_binary",
+        "timesfm3_t4_mv_ramp",
+        "timesfm3_t2_mv_hod",
+        "timesfm3_t1_uni",
+    } <= series_forecasters
+    for _lbl, pts in selected_series:
+        for ctx, rkey, rep in pts:
+            assert rkey.startswith("core__")
+            assert rep.panel_id == "cme_23x5"
+            assert rep.target_kind == "log_rv_gk"
+            assert rep.horizon_step == 1
+            assert "full_12" not in rkey
+            assert "truncate_and_record" not in rkey
+            assert ctx in (512, 2048, 8192)
+            # Confirm core T3@8192 was NOT overwritten by ablation_full12 sentinel (0.99)
+            if rep.forecaster_name == "timesfm3_t3_mv_binary" and ctx == 8192:
+                assert rep.by_regime["ALL_SHOCKS"].pinball_q90 == pytest.approx(0.25)
+
+    # 2. Binary vs Ramp: strictly matched log_rv_gk strict ctx=8192; log_har_hod_cal excluded
+    enc_selected, _ = select_binary_vs_ramp_entries(entries)
+    enc_map = {enc: (ctx, rkey, rep) for enc, ctx, rkey, rep in enc_selected}
+    assert list(enc_map.keys()) == ["Univariate", "HoD-only", "Binary 0/1", "Signed Ramp"]
+    for enc_name, (ctx, rkey, rep) in enc_map.items():
+        assert ctx == 8192, f"{enc_name} should use matched ctx=8192, got {ctx}"
+        assert rkey.startswith("core__")
+        assert rep.panel_id == "cme_23x5"
+        assert rep.target_kind == "log_rv_gk"
+        assert rep.horizon_step == 1
+        assert rep.policy_name == "native"
+        assert not rep.forecaster_name.startswith("log_har")
+
+    # 3. Calibration trade-off: strictly matched dense cme_23x5 log_rv_gk h=1 strip
+    cal_selected = select_calibration_tradeoff_entries(entries)
+    assert len(cal_selected) == 5
+    assert {rep.policy_name for _k, rep in cal_selected} == {
+        "native",
+        "aci",
+        "vcpi",
+        "ecc_pure",
+        "ecc_warmed",
+    }
+    for rkey, rep in cal_selected:
+        assert rkey.startswith("dense__")
+        assert rep.panel_id == "cme_23x5"
+        assert rep.target_kind == "log_rv_gk"
+        assert rep.horizon_step == 1
+
+    # 4. Negative-control heatmap: core/dense models prioritized ahead of ablations
+    hm_selected = select_negative_control_entries(entries, max_cols=6)
+    assert len(hm_selected) == 6
+    for rkey, rep in hm_selected:
+        assert not rkey.startswith("ablation_")
+        assert rep.panel_id == "cme_23x5"
+        assert rep.target_kind == "log_rv_gk"
+        assert rep.horizon_step == 1
+    hm_forecasters = {rep.forecaster_name for _k, rep in hm_selected}
+    assert "timesfm3_t3_mv_binary" in hm_forecasters
+    assert any(name.startswith(("log_har", "lgbm")) for name in hm_forecasters)
+
+
+def test_generate_figures_all_empty_nan_reports_under_w_error(tmp_path: Path) -> None:
+    """All-n=0 (NaN) reports and empty dicts render 4 valid PNGs with zero warnings."""
+    empty_report = EvaluationReport(
+        panel_id="cme_23x5",
+        target_kind="log_rv_gk",
+        forecaster_name="timesfm3_t3_mv_binary",
+        policy_name="native",
+        leakage_regime="STRICT_POST_CUTOFF",
+        warmup_before_utc=None,
+        horizon_step=1,
+        excluded_bars_count=10,
+        by_regime={"CALM": _empty_metrics(), "ALL_SHOCKS": _empty_metrics()},
+        by_asset={"ES=F::ALL_SHOCKS": _empty_metrics()},
+        negative_control_summary={"FOMC::CL=F": _empty_metrics()},
+    )
+
+    nan_dir = tmp_path / "nan_figs"
+    nan_paths = generate_figures({"all_empty_nan": empty_report}, output_dir=nan_dir, dpi=60)
+    assert [p.name for p in nan_paths] == list(EXPECTED_FIGURE_FILENAMES)
+    for path in nan_paths:
+        assert path.exists()
+        raw = path.read_bytes()
+        assert len(raw) > 500
+        assert raw[:8] == PNG_MAGIC
+
+    empty_dir = tmp_path / "zero_figs"
+    empty_paths = generate_figures({}, output_dir=empty_dir, dpi=60)
+    assert [p.name for p in empty_paths] == list(EXPECTED_FIGURE_FILENAMES)
+    for path in empty_paths:
+        assert path.exists()
+        assert path.read_bytes()[:8] == PNG_MAGIC
+
+
+def test_load_reports_json_rejects_corrupted_and_nonstandard_tokens(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Corrupted reports.json raises ValueError cleanly and exits 1 via CLI without traceback."""
+    valid_path = tmp_path / "valid.json"
+    save_reports_json({"ok": _make_report()}, valid_path)
+    valid_doc = json.loads(valid_path.read_text(encoding="utf-8"))
+
+    # Case 1: Missing required top-level report key ('panel_id')
+    missing_key_doc = json.loads(json.dumps(valid_doc))
+    del missing_key_doc["reports"]["ok"]["panel_id"]
+    p_missing = tmp_path / "missing_key.json"
+    p_missing.write_text(json.dumps(missing_key_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="panel_id"):
+        load_reports_json(p_missing)
+
+    # Case 2: Non-dict by_regime container
+    bad_container_doc = json.loads(json.dumps(valid_doc))
+    bad_container_doc["reports"]["ok"]["by_regime"] = ["not", "a", "dict"]
+    p_bad_container = tmp_path / "bad_container.json"
+    p_bad_container.write_text(json.dumps(bad_container_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="by_regime"):
+        load_reports_json(p_bad_container)
+
+    # Case 3: Missing required metric key inside by_regime entry
+    missing_metric_doc = json.loads(json.dumps(valid_doc))
+    del missing_metric_doc["reports"]["ok"]["by_regime"]["CALM"]["mae"]
+    p_missing_metric = tmp_path / "missing_metric.json"
+    p_missing_metric.write_text(json.dumps(missing_metric_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="mae"):
+        load_reports_json(p_missing_metric)
+
+    # Case 4: Non-string panel_id
+    bad_str_doc = json.loads(json.dumps(valid_doc))
+    bad_str_doc["reports"]["ok"]["panel_id"] = 12345
+    p_bad_str = tmp_path / "bad_str.json"
+    p_bad_str.write_text(json.dumps(bad_str_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="panel_id"):
+        load_reports_json(p_bad_str)
+
+    # Case 5: Raw non-RFC-8259 Infinity and NaN JSON tokens
+    raw_inf_text = valid_path.read_text(encoding="utf-8").replace('"mae": 0.42', '"mae": Infinity')
+    p_inf = tmp_path / "raw_inf.json"
+    p_inf.write_text(raw_inf_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="Infinity"):
+        load_reports_json(p_inf)
+
+    raw_nan_text = valid_path.read_text(encoding="utf-8").replace('"mae": 0.42', '"mae": NaN')
+    p_nan = tmp_path / "raw_nan.json"
+    p_nan.write_text(raw_nan_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="NaN"):
+        load_reports_json(p_nan)
+
+    # CLI `report` turns corrupted files into exit code 1 + concise ERROR on stderr
+    for bad_file in (p_missing, p_bad_container, p_inf):
+        rc = cli_main(["report", "--input", str(bad_file), "--output-dir", str(tmp_path / "out")])
+        assert rc == 1
+        assert "ERROR:" in capsys.readouterr().err

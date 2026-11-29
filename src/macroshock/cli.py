@@ -1142,7 +1142,6 @@ def _build_matrix_jobs(
     # 3. Targeted One-Factor Ablations (EventAnchorGrid post-cutoff)
     if suite in ("ablations", "all"):
         abl_policies = ("native", "ecc_pure")
-        crypto_ctxs = tuple(dict.fromkeys((*ablation_contexts, max_context)))
 
         # (a) ilar_gk on CME 23/5
         if "timesfm3" in selected_forecasters:
@@ -1300,11 +1299,12 @@ def _build_matrix_jobs(
                     policies=abl_policies,
                 )
 
-        # (d) Crypto 24/7 (log_rv_gk & ilar_gk, including strict ctx=15360)
+        # (d) Crypto 24/7 standard contexts (<= 8192) & baselines BEFORE max-context 15360 probes
+        # so any CUDA OOM -> CPU fallback on ctx=15360 never degrades earlier GPU cells.
         for crypto_target in ("log_rv_gk", "ilar_gk"):
             tgt = cast(TargetKind, crypto_target)
             if "timesfm3" in selected_forecasters:
-                for ctx in crypto_ctxs:
+                for ctx in ablation_contexts:
                     _add(
                         job_suite="ablations",
                         prefix="ablation_crypto",
@@ -1335,7 +1335,7 @@ def _build_matrix_jobs(
                     policies=abl_policies,
                 )
             if "fake" in selected_forecasters:
-                for ctx in crypto_ctxs:
+                for ctx in ablation_contexts:
                     _add(
                         job_suite="ablations",
                         prefix="ablation_crypto",
@@ -1351,7 +1351,42 @@ def _build_matrix_jobs(
                         policies=abl_policies,
                     )
 
-        # (e) Explicit truncate_and_record max-history ctx=15360 probe on CME 23/5
+        # (d-max) Crypto 24/7 strict max-context (15360) probes placed at tail of matrix
+        if max_context not in ablation_contexts:
+            for crypto_target in ("log_rv_gk", "ilar_gk"):
+                tgt = cast(TargetKind, crypto_target)
+                if "timesfm3" in selected_forecasters:
+                    _add(
+                        job_suite="ablations",
+                        prefix="ablation_crypto",
+                        panel_id=CRYPTO_PANEL_SPEC.panel_id,
+                        target=tgt,
+                        tier="tier1_core",
+                        fkey="timesfm3_t3_mv_binary",
+                        enc="binary",
+                        ctx=max_context,
+                        sched="event_anchor",
+                        period="post_cutoff",
+                        uf_policy=underfill_policy,
+                        policies=abl_policies,
+                    )
+                if "fake" in selected_forecasters:
+                    _add(
+                        job_suite="ablations",
+                        prefix="ablation_crypto",
+                        panel_id=CRYPTO_PANEL_SPEC.panel_id,
+                        target=tgt,
+                        tier="tier1_core",
+                        fkey="fake_t3_binary",
+                        enc="binary",
+                        ctx=max_context,
+                        sched="event_anchor",
+                        period="post_cutoff",
+                        uf_policy=underfill_policy,
+                        policies=abl_policies,
+                    )
+
+        # (e) Explicit truncate_and_record max-history ctx=15360 probe on CME 23/5 (tail)
         if "timesfm3" in selected_forecasters:
             _add(
                 job_suite="ablations",

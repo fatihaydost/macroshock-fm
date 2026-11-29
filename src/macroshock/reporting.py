@@ -12,10 +12,10 @@ import io
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -56,7 +56,48 @@ _VALID_TARGETS: frozenset[str] = frozenset(
 _PRECEDENCE_RANK: Mapping[str, int] = {
     fam: idx for idx, fam in enumerate(EVENT_PRECEDENCE)
 }
-_CTX_RE: re.Pattern[str] = re.compile(r"(?:ctx|@)(\d+)", re.IGNORECASE)
+_CTX_RE: re.Pattern[str] = re.compile(
+    r"(?:^|[^a-z0-9])(?:ctx|@)(\d+)(?:$|[^a-z0-9])", re.IGNORECASE
+)
+_TOKEN_SPLIT_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
+_NON_TIMESFM3_BASELINE_PREFIXES: tuple[str, ...] = (
+    "log_har",
+    "quantile_reg",
+    "lgbm",
+    "lightgbm",
+    "timesfm25",
+    "chronos2",
+)
+_REQUIRED_REPORT_FIELDS: tuple[str, ...] = (
+    "panel_id",
+    "target_kind",
+    "forecaster_name",
+    "policy_name",
+    "leakage_regime",
+    "horizon_step",
+    "excluded_bars_count",
+    "by_regime",
+    "by_asset",
+    "negative_control_summary",
+)
+_REQUIRED_METRIC_FIELDS: tuple[str, ...] = (
+    "n",
+    "mae",
+    "pinball_q90",
+    "mean_pinball",
+    "winkler_80",
+    "cov_q90",
+    "wilson_ci_95",
+    "width_q90_q50",
+    "width_q90_q10",
+)
+_ENCODING_ORDER: tuple[str, ...] = ("Univariate", "HoD-only", "Binary 0/1", "Signed Ramp")
+_ENCODING_PRIORITY: Mapping[str, int] = {
+    "Binary 0/1": 0,
+    "Signed Ramp": 1,
+    "HoD-only": 2,
+    "Univariate": 3,
+}
 
 # Colorblind-safe Okabe-Ito inspired scientific palette
 _PALETTE: tuple[str, ...] = (
@@ -127,12 +168,28 @@ def _json_float(value: float) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON numeric token {token!r} is not allowed")
+
+
 def _parse_json_float(value: Any, field_name: str) -> float:
     if value is None:
         return math.nan
     if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"{field_name} must be a number or null, got {value!r}")
-    return float(value)
+        raise ValueError(f"{field_name} must be a finite number or null, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name} must be finite or null, got {value!r}")
+    return val
+
+
+def _require_nonempty_str(entry: Mapping[str, Any], field: str, ctx: str) -> str:
+    if field not in entry:
+        raise ValueError(f"{ctx} missing required field {field!r}")
+    val = entry[field]
+    if not isinstance(val, str) or not val:
+        raise ValueError(f"{ctx}.{field} must be a non-empty string, got {val!r}")
+    return val
 
 
 def _serialize_metrics(metrics: RegimeMetrics) -> dict[str, Any]:
@@ -152,25 +209,30 @@ def _serialize_metrics(metrics: RegimeMetrics) -> dict[str, Any]:
     }
 
 
-def _deserialize_metrics(raw: Mapping[str, Any], ctx: str) -> RegimeMetrics:
-    n_raw = raw.get("n")
+def _deserialize_metrics(raw: Any, ctx: str) -> RegimeMetrics:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{ctx} must be a JSON object, got {type(raw).__name__}")
+    for field in _REQUIRED_METRIC_FIELDS:
+        if field not in raw:
+            raise ValueError(f"{ctx} missing required field {field!r}")
+    n_raw = raw["n"]
     if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw < 0:
         raise ValueError(f"{ctx}.n must be an int >= 0, got {n_raw!r}")
-    ci_raw = raw.get("wilson_ci_95")
+    ci_raw = raw["wilson_ci_95"]
     if not isinstance(ci_raw, list) or len(ci_raw) != 2:
         raise ValueError(f"{ctx}.wilson_ci_95 must be a 2-element list, got {ci_raw!r}")
     ci_lo = _parse_json_float(ci_raw[0], f"{ctx}.wilson_ci_95[0]")
     ci_hi = _parse_json_float(ci_raw[1], f"{ctx}.wilson_ci_95[1]")
     return RegimeMetrics(
         n=n_raw,
-        mae=_parse_json_float(raw.get("mae"), f"{ctx}.mae"),
-        pinball_q90=_parse_json_float(raw.get("pinball_q90"), f"{ctx}.pinball_q90"),
-        mean_pinball=_parse_json_float(raw.get("mean_pinball"), f"{ctx}.mean_pinball"),
-        winkler_80=_parse_json_float(raw.get("winkler_80"), f"{ctx}.winkler_80"),
-        cov_q90=_parse_json_float(raw.get("cov_q90"), f"{ctx}.cov_q90"),
+        mae=_parse_json_float(raw["mae"], f"{ctx}.mae"),
+        pinball_q90=_parse_json_float(raw["pinball_q90"], f"{ctx}.pinball_q90"),
+        mean_pinball=_parse_json_float(raw["mean_pinball"], f"{ctx}.mean_pinball"),
+        winkler_80=_parse_json_float(raw["winkler_80"], f"{ctx}.winkler_80"),
+        cov_q90=_parse_json_float(raw["cov_q90"], f"{ctx}.cov_q90"),
         wilson_ci_95=(ci_lo, ci_hi),
-        width_q90_q50=_parse_json_float(raw.get("width_q90_q50"), f"{ctx}.width_q90_q50"),
-        width_q90_q10=_parse_json_float(raw.get("width_q90_q10"), f"{ctx}.width_q90_q10"),
+        width_q90_q50=_parse_json_float(raw["width_q90_q50"], f"{ctx}.width_q90_q50"),
+        width_q90_q10=_parse_json_float(raw["width_q90_q10"], f"{ctx}.width_q90_q10"),
     )
 
 
@@ -416,64 +478,85 @@ def save_reports_json(
     return out_path
 
 
+def _deserialize_metrics_map(
+    entry: Mapping[str, Any],
+    field_name: str,
+    ctx: str,
+) -> dict[str, RegimeMetrics]:
+    raw_map = entry[field_name]
+    if not isinstance(raw_map, dict):
+        raise ValueError(
+            f"{ctx}.{field_name} must be a JSON object, got {type(raw_map).__name__}"
+        )
+    parsed: dict[str, RegimeMetrics] = {}
+    for k, v in raw_map.items():
+        if not isinstance(k, str) or not k:
+            raise ValueError(
+                f"{ctx}.{field_name} keys must be non-empty strings, got {k!r}"
+            )
+        parsed[k] = _deserialize_metrics(v, f"{ctx}.{field_name}[{k!r}]")
+    return parsed
+
+
 def load_reports_json(path: Path) -> dict[str, EvaluationReport]:
-    """Load and validate a mapping of EvaluationReports from reports.json."""
+    """Load and strictly validate a mapping of EvaluationReports from reports.json."""
     in_path = Path(path)
     if not in_path.exists():
         raise FileNotFoundError(f"Reports JSON file not found: {in_path}")
 
-    raw_doc = json.loads(in_path.read_text(encoding="utf-8"))
+    raw_text = in_path.read_text(encoding="utf-8")
+    raw_doc = json.loads(raw_text, parse_constant=_reject_nonstandard_json_constant)
     if not isinstance(raw_doc, dict) or not isinstance(raw_doc.get("reports"), dict):
         raise ValueError(f"Invalid reports JSON structure in {in_path}")
 
     reports_out: dict[str, EvaluationReport] = {}
     for key, entry in raw_doc["reports"].items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"Report key must be a non-empty string, got {key!r}")
+        ctx = f"reports[{key!r}]"
         if not isinstance(entry, dict):
-            raise ValueError(f"Report entry {key!r} must be a JSON object")
+            raise ValueError(f"{ctx} must be a JSON object, got {type(entry).__name__}")
 
-        target_raw = str(entry["target_kind"])
+        for field in _REQUIRED_REPORT_FIELDS:
+            if field not in entry:
+                raise ValueError(f"{ctx} missing required field {field!r}")
+
+        panel_id = _require_nonempty_str(entry, "panel_id", ctx)
+        target_raw = _require_nonempty_str(entry, "target_kind", ctx)
         if target_raw not in _VALID_TARGETS:
-            raise ValueError(f"Report {key!r} has unsupported target_kind {target_raw!r}")
+            raise ValueError(f"{ctx} has unsupported target_kind {target_raw!r}")
 
-        regime_raw = str(entry["leakage_regime"])
+        forecaster_name = _require_nonempty_str(entry, "forecaster_name", ctx)
+        policy_name = _require_nonempty_str(entry, "policy_name", ctx)
+
+        regime_raw = _require_nonempty_str(entry, "leakage_regime", ctx)
         if regime_raw not in _VALID_LEAKAGE_REGIMES:
-            raise ValueError(f"Report {key!r} has unsupported leakage_regime {regime_raw!r}")
+            raise ValueError(f"{ctx} has unsupported leakage_regime {regime_raw!r}")
 
         warmup_raw = entry.get("warmup_before_utc")
         warmup_dt: datetime | None = (
-            parse_utc_iso(warmup_raw, f"reports[{key!r}].warmup_before_utc")
+            parse_utc_iso(warmup_raw, f"{ctx}.warmup_before_utc")
             if warmup_raw is not None
             else None
         )
 
         horizon_step = entry["horizon_step"]
         if isinstance(horizon_step, bool) or not isinstance(horizon_step, int) or horizon_step < 1:
-            raise ValueError(f"Report {key!r} has invalid horizon_step {horizon_step!r}")
+            raise ValueError(f"{ctx} has invalid horizon_step {horizon_step!r}")
 
         excluded = entry["excluded_bars_count"]
         if isinstance(excluded, bool) or not isinstance(excluded, int) or excluded < 0:
-            raise ValueError(f"Report {key!r} has invalid excluded_bars_count {excluded!r}")
+            raise ValueError(f"{ctx} has invalid excluded_bars_count {excluded!r}")
 
-        by_regime = {
-            str(k): _deserialize_metrics(v, f"reports[{key!r}].by_regime[{k!r}]")
-            for k, v in entry.get("by_regime", {}).items()
-        }
-        by_asset = {
-            str(k): _deserialize_metrics(v, f"reports[{key!r}].by_asset[{k!r}]")
-            for k, v in entry.get("by_asset", {}).items()
-        }
-        neg_ctrl = {
-            str(k): _deserialize_metrics(
-                v, f"reports[{key!r}].negative_control_summary[{k!r}]"
-            )
-            for k, v in entry.get("negative_control_summary", {}).items()
-        }
+        by_regime = _deserialize_metrics_map(entry, "by_regime", ctx)
+        by_asset = _deserialize_metrics_map(entry, "by_asset", ctx)
+        neg_ctrl = _deserialize_metrics_map(entry, "negative_control_summary", ctx)
 
-        reports_out[str(key)] = EvaluationReport(
-            panel_id=str(entry["panel_id"]),
+        reports_out[key] = EvaluationReport(
+            panel_id=panel_id,
             target_kind=cast(TargetKind, target_raw),
-            forecaster_name=str(entry["forecaster_name"]),
-            policy_name=str(entry["policy_name"]),
+            forecaster_name=forecaster_name,
+            policy_name=policy_name,
             leakage_regime=cast(LeakageRegime, regime_raw),
             warmup_before_utc=warmup_dt,
             horizon_step=horizon_step,
@@ -494,17 +577,383 @@ def _parse_context_len(key: str, forecaster_name: str) -> int | None:
     return None
 
 
-def _parse_encoding_tag(key: str, forecaster_name: str) -> str | None:
-    combined = f"{key} {forecaster_name}".lower()
-    if "ramp" in combined or "t4" in combined:
+def _is_non_timesfm3_baseline(forecaster_name: str, key: str) -> bool:
+    fname = forecaster_name.strip().lower()
+    if fname.startswith(_NON_TIMESFM3_BASELINE_PREFIXES):
+        return True
+    key_segments = key.lower().split("__")
+    return any(seg.startswith(_NON_TIMESFM3_BASELINE_PREFIXES) for seg in key_segments)
+
+
+def _match_encoding_tokens(tokens: set[str]) -> str | None:
+    if "t4" in tokens or "ramp" in tokens:
         return "Signed Ramp"
-    if "binary" in combined or "t3" in combined:
+    if "t3" in tokens or "binary" in tokens:
         return "Binary 0/1"
-    if "hod" in combined or "t2" in combined:
+    if "t2" in tokens or "hod" in tokens:
         return "HoD-only"
-    if "_uni" in combined or "t1" in combined:
+    if "t1" in tokens or "uni" in tokens:
         return "Univariate"
     return None
+
+
+def _parse_encoding_tag(key: str, forecaster_name: str) -> str | None:
+    """Classify TimesFM3/fake covariate encoding using exact token boundaries only."""
+    if _is_non_timesfm3_baseline(forecaster_name, key):
+        return None
+    fn_tokens = {tok for tok in _TOKEN_SPLIT_RE.split(forecaster_name.lower()) if tok}
+    matched = _match_encoding_tokens(fn_tokens)
+    if matched is not None:
+        return matched
+    key_tokens = {tok for tok in _TOKEN_SPLIT_RE.split(key.lower()) if tok}
+    return _match_encoding_tokens(key_tokens)
+
+
+def _parse_suite_tag(key: str) -> Literal["core", "dense", "ablation", "other"]:
+    first = key.lower().split("__", 1)[0]
+    if first == "core":
+        return "core"
+    if first == "dense":
+        return "dense"
+    if first.startswith("ablation"):
+        return "ablation"
+    return "other"
+
+
+def _parse_tier_tag(key: str) -> Literal["tier1_core", "full_12", "unknown"]:
+    parts = set(key.lower().split("__"))
+    if "full_12" in parts or "ablation_full12" in parts:
+        return "full_12"
+    if "tier1_core" in parts:
+        return "tier1_core"
+    return "unknown"
+
+
+def _parse_underfill_tag(key: str) -> Literal["strict", "truncate_and_record"]:
+    parts = set(key.lower().split("__"))
+    if "truncate_and_record" in parts or "ablation_cme_maxhist" in parts:
+        return "truncate_and_record"
+    return "strict"
+
+
+def _pick_primary_slice_tuple(
+    entries: Sequence[tuple[str, EvaluationReport]],
+) -> tuple[str, TargetKind, int]:
+    """Select canonical (panel_id, target_kind, horizon_step) preferring CME log_rv_gk h=1."""
+    tuples = {(rep.panel_id, rep.target_kind, rep.horizon_step) for _k, rep in entries}
+    return min(
+        tuples,
+        key=lambda t: (
+            0 if t[0] == "cme_23x5" else 1,
+            0 if t[1] == "log_rv_gk" else 1,
+            0 if t[2] == 1 else t[2],
+            t,
+        ),
+    )
+
+
+def _select_primary_slice(
+    entries: Sequence[tuple[str, EvaluationReport]],
+    *,
+    prefer_suite: Literal["core", "dense"] = "core",
+    require_strict: bool = True,
+    prefer_tier1: bool = True,
+) -> list[tuple[str, EvaluationReport]]:
+    """Filter entries to one apples-to-apples (suite, tier, strict, panel, target, h) slice."""
+    if not entries:
+        return []
+
+    filtered = list(entries)
+    if require_strict:
+        strict_only = [item for item in filtered if _parse_underfill_tag(item[0]) == "strict"]
+        if strict_only:
+            filtered = strict_only
+
+    if prefer_tier1:
+        tier1_only = [item for item in filtered if _parse_tier_tag(item[0]) != "full_12"]
+        if tier1_only:
+            filtered = tier1_only
+
+    if prefer_suite == "dense":
+        dense_only = [item for item in filtered if _parse_suite_tag(item[0]) == "dense"]
+        if dense_only:
+            filtered = dense_only
+        else:
+            core_only = [item for item in filtered if _parse_suite_tag(item[0]) == "core"]
+            if core_only:
+                filtered = core_only
+    else:
+        core_only = [item for item in filtered if _parse_suite_tag(item[0]) == "core"]
+        if core_only:
+            filtered = core_only
+        else:
+            non_abl = [
+                item for item in filtered if _parse_suite_tag(item[0]) not in ("ablation", "dense")
+            ]
+            if non_abl:
+                filtered = non_abl
+
+    primary_tuple = _pick_primary_slice_tuple(filtered)
+    return [
+        (key, rep)
+        for key, rep in filtered
+        if (rep.panel_id, rep.target_kind, rep.horizon_step) == primary_tuple
+    ]
+
+
+def _pick_metric_for_scaling(report: EvaluationReport) -> RegimeMetrics | None:
+    shock_m = report.by_regime.get("ALL_SHOCKS")
+    if shock_m is not None and math.isfinite(shock_m.pinball_q90):
+        return shock_m
+    calm_m = report.by_regime.get("CALM")
+    if calm_m is not None and math.isfinite(calm_m.pinball_q90):
+        return calm_m
+    return None
+
+
+def select_context_scaling_series(
+    entries: Sequence[tuple[str, EvaluationReport]],
+    *,
+    max_series: int = 8,
+) -> tuple[
+    list[tuple[str, list[tuple[int, str, EvaluationReport]]]],
+    list[tuple[str, EvaluationReport]],
+]:
+    """Select matched core context-scaling curves prioritizing Native/ECC-Pure T3, T4, T2, T1."""
+    primary = _select_primary_slice(
+        entries,
+        prefer_suite="core",
+        require_strict=True,
+        prefer_tier1=True,
+    )
+    grouped: dict[tuple[str, str], dict[int, tuple[str, EvaluationReport]]] = {}
+    fallback: list[tuple[str, EvaluationReport]] = []
+
+    for key, report in primary:
+        if _pick_metric_for_scaling(report) is None:
+            continue
+        ctx = _parse_context_len(key, report.forecaster_name)
+        if ctx is not None:
+            pol_label = format_policy_label(report)
+            series_key = (report.forecaster_name, pol_label)
+            ctx_map = grouped.setdefault(series_key, {})
+            if ctx not in ctx_map or key < ctx_map[ctx][0]:
+                ctx_map[ctx] = (key, report)
+        else:
+            fallback.append((key, report))
+
+    def _series_priority(item: tuple[tuple[str, str], dict[int, tuple[str, EvaluationReport]]]):
+        (fname, pol_label), ctx_map = item
+        sample_key = next(iter(ctx_map.values()))[0]
+        enc = _parse_encoding_tag(sample_key, fname)
+        enc_rank = _ENCODING_PRIORITY.get(enc or "", 4)
+        pol_rank = 0 if pol_label == "Native" else (1 if pol_label == "ECC-Pure" else 2)
+        return (pol_rank, enc_rank, fname, pol_label)
+
+    ordered: list[tuple[str, list[tuple[int, str, EvaluationReport]]]] = []
+    for (fname, pol_label), ctx_map in sorted(grouped.items(), key=_series_priority)[:max_series]:
+        pts = [(ctx, k, r) for ctx, (k, r) in sorted(ctx_map.items())]
+        sample_rep = pts[0][2]
+        label = (
+            f"{fname} | {pol_label} "
+            f"[{sample_rep.panel_id}, {sample_rep.target_kind}, h={sample_rep.horizon_step}]"
+        )
+        ordered.append((label, pts))
+
+    fallback.sort(key=lambda item: item[0])
+    return ordered, fallback
+
+
+def select_binary_vs_ramp_entries(
+    entries: Sequence[tuple[str, EvaluationReport]],
+) -> tuple[
+    list[tuple[str, int | None, str, EvaluationReport]],
+    list[tuple[str, EvaluationReport]],
+]:
+    """Select matched core encoding entries at the highest shared strict context length."""
+    primary = _select_primary_slice(
+        entries,
+        prefer_suite="core",
+        require_strict=True,
+        prefer_tier1=True,
+    )
+    grouped_native: dict[str, list[tuple[int | None, str, EvaluationReport]]] = {}
+    grouped_any: dict[str, list[tuple[int | None, str, EvaluationReport]]] = {}
+    fallback: list[tuple[str, EvaluationReport]] = []
+
+    for key, report in primary:
+        if _pick_metric_for_scaling(report) is None:
+            continue
+        enc = _parse_encoding_tag(key, report.forecaster_name)
+        if enc is not None:
+            ctx = _parse_context_len(key, report.forecaster_name)
+            grouped_any.setdefault(enc, []).append((ctx, key, report))
+            if report.policy_name.lower() == "native":
+                grouped_native.setdefault(enc, []).append((ctx, key, report))
+        else:
+            fallback.append((key, report))
+
+    ordered_encs = [enc for enc in _ENCODING_ORDER if enc in grouped_any]
+    if not ordered_encs:
+        fallback.sort(key=lambda item: item[0])
+        return [], fallback
+
+    candidates_by_enc: dict[str, list[tuple[int | None, str, EvaluationReport]]] = {
+        enc: sorted(
+            grouped_native.get(enc) or grouped_any[enc],
+            key=lambda item: (-1 if item[0] is None else item[0], item[1]),
+        )
+        for enc in ordered_encs
+    }
+
+    ctx_sets: list[set[int]] = [
+        {c for c, _, _ in items if c is not None} for items in candidates_by_enc.values()
+    ]
+    non_empty_sets = [s for s in ctx_sets if s]
+    shared_ctx: int | None = None
+    if non_empty_sets:
+        common = set.intersection(*non_empty_sets)
+        if common:
+            shared_ctx = max(common)
+        else:
+            # Pick context shared by the largest number of encodings (tie-break: highest ctx)
+            all_ctxs = set.union(*non_empty_sets)
+            shared_ctx = max(
+                all_ctxs,
+                key=lambda c: (sum(1 for s in non_empty_sets if c in s), c),
+            )
+
+    selected: list[tuple[str, int | None, str, EvaluationReport]] = []
+    for enc in ordered_encs:
+        items = candidates_by_enc[enc]
+        chosen: tuple[int | None, str, EvaluationReport] | None = None
+        if shared_ctx is not None:
+            exact = [item for item in items if item[0] == shared_ctx]
+            if exact:
+                chosen = exact[0]
+        if chosen is None:
+            chosen = max(items, key=lambda item: (-1 if item[0] is None else item[0]))
+        selected.append((enc, chosen[0], chosen[1], chosen[2]))
+
+    return selected, []
+
+
+def select_calibration_tradeoff_entries(
+    entries: Sequence[tuple[str, EvaluationReport]],
+) -> list[tuple[str, EvaluationReport]]:
+    """Select matched dense (or fallback core) entries with finite calm width and shock cov."""
+    primary = _select_primary_slice(
+        entries,
+        prefer_suite="dense",
+        require_strict=True,
+        prefer_tier1=True,
+    )
+    selected: list[tuple[str, EvaluationReport]] = []
+    for key, report in primary:
+        calm_m = report.by_regime.get("CALM")
+        shock_m = report.by_regime.get("ALL_SHOCKS")
+        if calm_m is None or shock_m is None:
+            continue
+        width_x = (
+            calm_m.width_q90_q10
+            if math.isfinite(calm_m.width_q90_q10)
+            else calm_m.width_q90_q50
+        )
+        if math.isfinite(width_x) and math.isfinite(shock_m.cov_q90):
+            selected.append((key, report))
+    return selected
+
+
+def select_negative_control_entries(
+    entries: Sequence[tuple[str, EvaluationReport]],
+    *,
+    max_cols: int = 6,
+) -> list[tuple[str, EvaluationReport]]:
+    """Select matched primary CME/log_rv_gk/h=1 models prioritizing core/dense over ablations."""
+    if not entries:
+        return []
+
+    filtered = list(entries)
+    with_neg = [item for item in filtered if item[1].negative_control_summary]
+    if with_neg:
+        filtered = with_neg
+
+    strict_only = [item for item in filtered if _parse_underfill_tag(item[0]) == "strict"]
+    if strict_only:
+        filtered = strict_only
+
+    tier1_only = [item for item in filtered if _parse_tier_tag(item[0]) != "full_12"]
+    if tier1_only:
+        filtered = tier1_only
+
+    primary_tuple = _pick_primary_slice_tuple(filtered)
+    filtered = [
+        (key, rep)
+        for key, rep in filtered
+        if (rep.panel_id, rep.target_kind, rep.horizon_step) == primary_tuple
+    ]
+
+    core_or_dense = [
+        item for item in filtered if _parse_suite_tag(item[0]) in ("core", "dense")
+    ]
+    if core_or_dense:
+        filtered = core_or_dense
+
+    def _hm_priority(item: tuple[str, EvaluationReport]) -> tuple[int, int, int, int, int, str]:
+        key, rep = item
+        suite = _parse_suite_tag(key)
+        suite_rank = 0 if suite == "core" else (1 if suite == "dense" else 2)
+        fname = rep.forecaster_name.lower()
+        enc = _parse_encoding_tag(key, rep.forecaster_name)
+        pol = format_policy_label(rep)
+        pol_rank = {"Native": 0, "ECC-Pure": 1, "ACI": 2, "VCPI": 3}.get(pol, 4)
+
+        if enc == "Binary 0/1":
+            model_rank = 0
+        elif fname.startswith("log_har_hod_cal"):
+            model_rank = 1
+        elif fname.startswith(("lgbm", "lightgbm")):
+            model_rank = 2
+        elif enc == "Signed Ramp":
+            model_rank = 3
+        elif enc == "HoD-only":
+            model_rank = 4
+        elif enc == "Univariate":
+            model_rank = 5
+        elif fname.startswith("log_har"):
+            model_rank = 6
+        else:
+            model_rank = 7
+
+        # Tier 0 showcases T3 Native + T3 ECC-Pure + Native baselines/encodings first
+        headline_tier = (
+            0
+            if (enc == "Binary 0/1" and pol in ("Native", "ECC-Pure")) or pol == "Native"
+            else 1
+        )
+        ctx = _parse_context_len(key, rep.forecaster_name)
+        ctx_desc = -(ctx if ctx is not None else 0)
+        return (headline_tier, model_rank, pol_rank, suite_rank, ctx_desc, key)
+
+    ranked = sorted(filtered, key=_hm_priority)
+
+    # Prefer distinct (forecaster_name, policy_label) pairs at their highest available context
+    chosen: list[tuple[str, EvaluationReport]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    leftovers: list[tuple[str, EvaluationReport]] = []
+    for item in ranked:
+        pair = (item[1].forecaster_name, format_policy_label(item[1]))
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            chosen.append(item)
+            if len(chosen) >= max_cols:
+                break
+        else:
+            leftovers.append(item)
+
+    if len(chosen) < max_cols:
+        chosen.extend(leftovers[: max_cols - len(chosen)])
+    return chosen[:max_cols]
 
 
 def _short_label(key: str, report: EvaluationReport) -> str:
@@ -547,7 +996,14 @@ def _plot_context_scaling(
 
     if not active_regimes:
         ax = fig.add_subplot(1, 1, 1)
-        ax.text(0.5, 0.5, "No evaluation reports available", ha="center", va="center")
+        ax.text(
+            0.5,
+            0.5,
+            "No evaluation reports available",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+        )
         ax.axis("off")
         return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
@@ -558,22 +1014,7 @@ def _plot_context_scaling(
         _style_axes(ax_pb)
         _style_axes(ax_cov)
 
-        series_map: dict[str, list[tuple[int, RegimeMetrics]]] = {}
-        fallback_points: list[tuple[str, RegimeMetrics]] = []
-
-        for key, report in entries:
-            m = report.by_regime.get("ALL_SHOCKS") or report.by_regime.get("CALM")
-            if m is None or not math.isfinite(m.pinball_q90):
-                continue
-            ctx = _parse_context_len(key, report.forecaster_name)
-            if ctx is not None:
-                series_label = (
-                    f"{report.forecaster_name} | {format_policy_label(report)} "
-                    f"[{report.panel_id}, {report.target_kind}, h={report.horizon_step}]"
-                )
-                series_map.setdefault(series_label, []).append((ctx, m))
-            else:
-                fallback_points.append((_short_label(key, report), m))
+        selected_series, fallback_entries = select_context_scaling_series(entries)
 
         regime_title = REGIME_SECTION_HEADERS[regime]
         ax_pb.set_title(f"{regime_title}\nAll Shocks Pinball(q90)", fontsize=10)
@@ -582,28 +1023,27 @@ def _plot_context_scaling(
         ax_cov.set_ylabel("q90 Coverage (%)", fontsize=9)
         ax_cov.axhline(90.0, color="#222222", linestyle="--", linewidth=1.0, label="Nominal 90%")
 
-        if series_map:
+        if selected_series:
             all_ctxs: set[int] = set()
-            for idx, (label, pts) in enumerate(sorted(series_map.items())[:7]):
-                # Deduplicate identical context lengths by keeping the first sorted entry
-                by_ctx: dict[int, RegimeMetrics] = {}
-                for ctx_val, met in sorted(pts, key=lambda pair: pair[0]):
-                    by_ctx.setdefault(ctx_val, met)
-                ctxs = sorted(by_ctx)
+            for idx, (label, pts) in enumerate(selected_series):
+                ctxs = [ctx for ctx, _k, _r in pts]
                 all_ctxs.update(ctxs)
-                pbs = [by_ctx[c].pinball_q90 for c in ctxs]
-                covs = [by_ctx[c].cov_q90 * 100.0 for c in ctxs]
+                metrics_list = [_pick_metric_for_scaling(r) for _c, _k, r in pts]
+                pbs = [m.pinball_q90 for m in metrics_list if m is not None]
+                covs = [m.cov_q90 * 100.0 for m in metrics_list if m is not None]
                 yerr_lo = [
-                    max(0.0, (by_ctx[c].cov_q90 - by_ctx[c].wilson_ci_95[0]) * 100.0)
-                    if math.isfinite(by_ctx[c].wilson_ci_95[0])
+                    max(0.0, (m.cov_q90 - m.wilson_ci_95[0]) * 100.0)
+                    if math.isfinite(m.wilson_ci_95[0])
                     else 0.0
-                    for c in ctxs
+                    for m in metrics_list
+                    if m is not None
                 ]
                 yerr_hi = [
-                    max(0.0, (by_ctx[c].wilson_ci_95[1] - by_ctx[c].cov_q90) * 100.0)
-                    if math.isfinite(by_ctx[c].wilson_ci_95[1])
+                    max(0.0, (m.wilson_ci_95[1] - m.cov_q90) * 100.0)
+                    if math.isfinite(m.wilson_ci_95[1])
                     else 0.0
-                    for c in ctxs
+                    for m in metrics_list
+                    if m is not None
                 ]
                 color = _PALETTE[idx % len(_PALETTE)]
                 ax_pb.plot(ctxs, pbs, marker="o", linewidth=1.8, color=color, label=label)
@@ -630,11 +1070,13 @@ def _plot_context_scaling(
             ax_cov.set_ylim(0.0, 105.0)
             if ax_pb.get_legend_handles_labels()[0]:
                 ax_pb.legend(fontsize=7, loc="best")
-        elif fallback_points:
-            labels = [lbl for lbl, _ in fallback_points[:8]]
+        elif fallback_entries:
+            capped = fallback_entries[:8]
+            labels = [_short_label(k, r) for k, r in capped]
+            metrics_list = [_pick_metric_for_scaling(r) for _k, r in capped]
             x_pos = np.arange(len(labels))
-            pbs = [m.pinball_q90 for _, m in fallback_points[:8]]
-            covs = [m.cov_q90 * 100.0 for _, m in fallback_points[:8]]
+            pbs = [m.pinball_q90 for m in metrics_list if m is not None]
+            covs = [m.cov_q90 * 100.0 for m in metrics_list if m is not None]
             ax_pb.bar(x_pos, pbs, color=_PALETTE[0], alpha=0.85)
             ax_pb.set_xticks(x_pos)
             ax_pb.set_xticklabels(labels, rotation=25, ha="right", fontsize=7)
@@ -643,8 +1085,23 @@ def _plot_context_scaling(
             ax_cov.set_xticklabels(labels, rotation=25, ha="right", fontsize=7)
             ax_cov.set_ylim(0.0, 105.0)
         else:
-            ax_pb.text(0.5, 0.5, "No finite shock metrics", ha="center", va="center")
-            ax_cov.text(0.5, 0.5, "No finite coverage metrics", ha="center", va="center")
+            ax_pb.text(
+                0.5,
+                0.5,
+                "No finite shock metrics",
+                ha="center",
+                va="center",
+                transform=ax_pb.transAxes,
+            )
+            ax_cov.set_ylim(0.0, 105.0)
+            ax_cov.text(
+                0.5,
+                0.5,
+                "No finite coverage metrics",
+                ha="center",
+                va="center",
+                transform=ax_cov.transAxes,
+            )
 
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
@@ -664,11 +1121,17 @@ def _plot_binary_vs_ramp(
 
     if not active_regimes:
         ax = fig.add_subplot(1, 1, 1)
-        ax.text(0.5, 0.5, "No evaluation reports available", ha="center", va="center")
+        ax.text(
+            0.5,
+            0.5,
+            "No evaluation reports available",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+        )
         ax.axis("off")
         return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
-    encoding_order = ("Univariate", "HoD-only", "Binary 0/1", "Signed Ramp")
     encoding_colors = {
         "Univariate": "#4D4D4D",
         "HoD-only": "#E69F00",
@@ -683,21 +1146,7 @@ def _plot_binary_vs_ramp(
         _style_axes(ax_pb)
         _style_axes(ax_cov)
 
-        grouped_native: dict[str, list[tuple[int | None, RegimeMetrics]]] = {}
-        grouped_any: dict[str, list[tuple[int | None, RegimeMetrics]]] = {}
-        fallback_items: list[tuple[str, RegimeMetrics]] = []
-        for key, report in entries:
-            m = report.by_regime.get("ALL_SHOCKS") or report.by_regime.get("CALM")
-            if m is None or not math.isfinite(m.pinball_q90):
-                continue
-            enc = _parse_encoding_tag(key, report.forecaster_name)
-            if enc is not None:
-                item = (_parse_context_len(key, report.forecaster_name), m)
-                grouped_any.setdefault(enc, []).append(item)
-                if report.policy_name.lower() == "native":
-                    grouped_native.setdefault(enc, []).append(item)
-            else:
-                fallback_items.append((_short_label(key, report), m))
+        enc_selected, fallback_entries = select_binary_vs_ramp_entries(entries)
 
         regime_title = REGIME_SECTION_HEADERS[regime]
         ax_pb.set_title(f"{regime_title}\nAll Shocks Pinball(q90)", fontsize=10)
@@ -706,9 +1155,7 @@ def _plot_binary_vs_ramp(
         ax_cov.set_ylabel("q90 Coverage (%)", fontsize=9)
         ax_cov.axhline(90.0, color="#222222", linestyle="--", linewidth=1.0)
 
-        ordered_encs = [enc for enc in encoding_order if enc in grouped_any]
-        if ordered_encs:
-            # Prefer Native policy per encoding so covariate comparison is apples-to-apples
+        if enc_selected:
             bars_pb: list[float] = []
             bars_cov: list[float] = []
             yerr_lo: list[float] = []
@@ -716,14 +1163,11 @@ def _plot_binary_vs_ramp(
             bar_colors: list[str] = []
             bar_labels: list[str] = []
 
-            for enc in ordered_encs:
-                candidates = grouped_native.get(enc) or grouped_any[enc]
-                # Prefer highest available context length for encoding comparison
-                best_ctx, best_m = max(
-                    candidates,
-                    key=lambda item: (-1 if item[0] is None else item[0]),
-                )
-                ctx_suffix = f"\n(ctx={best_ctx})" if best_ctx is not None else ""
+            for enc, ctx_val, _rkey, report in enc_selected:
+                best_m = _pick_metric_for_scaling(report)
+                if best_m is None:
+                    continue
+                ctx_suffix = f"\n(ctx={ctx_val})" if ctx_val is not None else ""
                 bar_labels.append(f"{enc}{ctx_suffix}")
                 bars_pb.append(best_m.pinball_q90)
                 bars_cov.append(best_m.cov_q90 * 100.0)
@@ -758,21 +1202,44 @@ def _plot_binary_vs_ramp(
             ax_cov.set_xticks(x_pos)
             ax_cov.set_xticklabels(bar_labels, fontsize=8)
             ax_cov.set_ylim(0.0, 105.0)
-        elif fallback_items:
-            labels = [lbl for lbl, _ in fallback_items[:6]]
+        elif fallback_entries:
+            capped = fallback_entries[:6]
+            labels = [_short_label(k, r) for k, r in capped]
+            metrics_list = [_pick_metric_for_scaling(r) for _k, r in capped]
             x_pos = np.arange(len(labels))
-            ax_pb.bar(x_pos, [m.pinball_q90 for _, m in fallback_items[:6]], color=_PALETTE[0])
+            ax_pb.bar(
+                x_pos,
+                [m.pinball_q90 for m in metrics_list if m is not None],
+                color=_PALETTE[0],
+            )
             ax_pb.set_xticks(x_pos)
             ax_pb.set_xticklabels(labels, rotation=20, ha="right", fontsize=7)
             ax_cov.bar(
-                x_pos, [m.cov_q90 * 100.0 for _, m in fallback_items[:6]], color=_PALETTE[2]
+                x_pos,
+                [m.cov_q90 * 100.0 for m in metrics_list if m is not None],
+                color=_PALETTE[2],
             )
             ax_cov.set_xticks(x_pos)
             ax_cov.set_xticklabels(labels, rotation=20, ha="right", fontsize=7)
             ax_cov.set_ylim(0.0, 105.0)
         else:
-            ax_pb.text(0.5, 0.5, "No encoding ablation reports", ha="center", va="center")
-            ax_cov.text(0.5, 0.5, "No encoding ablation reports", ha="center", va="center")
+            ax_pb.text(
+                0.5,
+                0.5,
+                "No encoding ablation reports",
+                ha="center",
+                va="center",
+                transform=ax_pb.transAxes,
+            )
+            ax_cov.set_ylim(0.0, 105.0)
+            ax_cov.text(
+                0.5,
+                0.5,
+                "No encoding ablation reports",
+                ha="center",
+                va="center",
+                transform=ax_cov.transAxes,
+            )
 
     return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
@@ -792,12 +1259,19 @@ def _plot_calibration_tradeoff(
 
     if not active_regimes:
         ax = fig.add_subplot(1, 1, 1)
-        ax.text(0.5, 0.5, "No evaluation reports available", ha="center", va="center")
+        ax.text(
+            0.5,
+            0.5,
+            "No evaluation reports available",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+        )
         ax.axis("off")
         return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
     for col_idx, regime in enumerate(active_regimes):
-        entries = partitioned[regime]
+        selected_entries = select_calibration_tradeoff_entries(partitioned[regime])
         ax = fig.add_subplot(1, n_regimes, col_idx + 1)
         _style_axes(ax)
         ax.set_title(REGIME_SECTION_HEADERS[regime], fontsize=10)
@@ -807,19 +1281,14 @@ def _plot_calibration_tradeoff(
 
         grouped_pts: dict[str, tuple[list[float], list[float], list[float], list[float]]] = {}
         plotted = 0
-        for _key, report in entries:
-            calm_m = report.by_regime.get("CALM")
-            shock_m = report.by_regime.get("ALL_SHOCKS")
-            if calm_m is None or shock_m is None:
-                continue
+        for _key, report in selected_entries:
+            calm_m = report.by_regime["CALM"]
+            shock_m = report.by_regime["ALL_SHOCKS"]
             width_x = (
                 calm_m.width_q90_q10
                 if math.isfinite(calm_m.width_q90_q10)
                 else calm_m.width_q90_q50
             )
-            if not (math.isfinite(width_x) and math.isfinite(shock_m.cov_q90)):
-                continue
-
             pol_label = format_policy_label(report)
             cov_y = shock_m.cov_q90 * 100.0
             lo_err = (
@@ -856,7 +1325,14 @@ def _plot_calibration_tradeoff(
 
         ax.set_ylim(0.0, 105.0)
         if plotted == 0:
-            ax.text(0.5, 0.5, "No finite calm/shock pairs", ha="center", va="center")
+            ax.text(
+                0.5,
+                0.5,
+                "No finite calm/shock pairs",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+            )
         elif ax.get_legend_handles_labels()[0]:
             ax.legend(fontsize=7.5, loc="best")
 
@@ -880,23 +1356,21 @@ def _plot_negative_control_heatmap(
 
     if not active_regimes:
         ax = fig.add_subplot(1, 1, 1)
-        ax.text(0.5, 0.5, "No evaluation reports available", ha="center", va="center")
+        ax.text(
+            0.5,
+            0.5,
+            "No evaluation reports available",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+        )
         ax.axis("off")
         return _save_figure_atomic(fig, output_path, canvas_cls, dpi=dpi)
 
     cmap = colormaps["RdYlGn"].with_extremes(bad="#EAEAEA")
 
     for col_idx, regime in enumerate(active_regimes):
-        ranked_entries = sorted(
-            partitioned[regime],
-            key=lambda item: (
-                0 if item[1].negative_control_summary else 1,
-                0 if item[1].target_kind == "log_rv_gk" else 1,
-                item[1].horizon_step,
-                item[0],
-            ),
-        )
-        entries = ranked_entries[:6]
+        entries = select_negative_control_entries(partitioned[regime], max_cols=6)
         ax = fig.add_subplot(1, n_regimes, col_idx + 1)
         ax.set_title(REGIME_SECTION_HEADERS[regime], fontsize=10)
 
@@ -925,7 +1399,14 @@ def _plot_negative_control_heatmap(
                     slice_specs.append(("asset", asset_key, f"{sym} (Shock)"))
 
         if not entries or not slice_specs:
-            ax.text(0.5, 0.5, "No negative-control slices available", ha="center", va="center")
+            ax.text(
+                0.5,
+                0.5,
+                "No negative-control slices available",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+            )
             ax.axis("off")
             continue
 
@@ -946,6 +1427,18 @@ def _plot_negative_control_heatmap(
                     mat[r_idx, c_idx] = met.cov_q90 * 100.0
                     widths[r_idx, c_idx] = met.width_q90_q50
 
+        if not bool(np.any(np.isfinite(mat))):
+            ax.text(
+                0.5,
+                0.5,
+                "No finite negative-control observations",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+            )
+            ax.axis("off")
+            continue
+
         masked = np.ma.masked_invalid(mat)
         im = ax.imshow(masked, cmap=cmap, vmin=0.0, vmax=100.0, aspect="auto")
 
@@ -964,7 +1457,7 @@ def _plot_negative_control_heatmap(
                     cell_txt = (
                         f"{val:.0f}%\nW={w_val:.2f}" if math.isfinite(w_val) else f"{val:.0f}%"
                     )
-                    text_color = "#111111" if 25.0 <= val <= 85.0 else "#000000"
+                    text_color = "#111111" if 25.0 <= val <= 85.0 else "#FFFFFF"
                     ax.text(
                         c_idx,
                         r_idx,
@@ -1049,4 +1542,8 @@ __all__ = [
     "load_reports_json",
     "render_markdown_tables",
     "save_reports_json",
+    "select_binary_vs_ramp_entries",
+    "select_calibration_tradeoff_entries",
+    "select_context_scaling_series",
+    "select_negative_control_entries",
 ]
