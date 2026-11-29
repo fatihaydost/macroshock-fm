@@ -16,7 +16,16 @@ from macroshock.forecasting._rolling import (
     OriginSchedule,
     run_rolling_forecasts,
 )
-from macroshock.forecasting.baselines import FakeForecaster, LogHARHoDForecaster
+from macroshock.forecasting.baselines import (
+    Chronos2Forecaster,
+    FakeForecaster,
+    LightGBMForecaster,
+    LogHARHoDForecaster,
+    QuantileRegForecaster,
+    TimesFM25Forecaster,
+    UnivariateFMBackend,
+    UnivariateFMRequest,
+)
 from macroshock.forecasting.timesfm3 import (
     MAX_CONTEXT_LEN,
     TIMESFM3_DECILES,
@@ -32,6 +41,7 @@ __all__ = [
     "DEFAULT_QUANTILES",
     "MAX_CONTEXT_LEN",
     "TIMESFM3_DECILES",
+    "Chronos2Forecaster",
     "ContextLimitError",
     "DenseContiguousGrid",
     "EventAnchorGrid",
@@ -41,14 +51,19 @@ __all__ = [
     "ForecastRun",
     "Forecaster",
     "LicenseTag",
+    "LightGBMForecaster",
     "LiveOrigin",
     "LogHARHoDForecaster",
     "NonFiniteForecastError",
     "OriginSchedule",
+    "QuantileRegForecaster",
     "TimesFM3Backend",
     "TimesFM3BatchRequest",
     "TimesFM3Config",
     "TimesFM3Forecaster",
+    "TimesFM25Forecaster",
+    "UnivariateFMBackend",
+    "UnivariateFMRequest",
     "WeightHygieneError",
     "run_rolling_forecasts",
 ]

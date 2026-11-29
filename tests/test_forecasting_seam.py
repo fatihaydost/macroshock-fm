@@ -16,6 +16,7 @@ import pytest
 
 from macroshock.forecasting import (
     DEFAULT_QUANTILES,
+    Chronos2Forecaster,
     ContextLimitError,
     DenseContiguousGrid,
     EventAnchorGrid,
@@ -24,12 +25,16 @@ from macroshock.forecasting import (
     ForecastBundle,
     Forecaster,
     ForecastRun,
+    LightGBMForecaster,
     LiveOrigin,
     LogHARHoDForecaster,
     NonFiniteForecastError,
+    QuantileRegForecaster,
     TimesFM3BatchRequest,
     TimesFM3Config,
     TimesFM3Forecaster,
+    TimesFM25Forecaster,
+    UnivariateFMRequest,
     WeightHygieneError,
     run_rolling_forecasts,
 )
@@ -37,6 +42,7 @@ from macroshock.market_panel import (
     BinarySpikeEncoder,
     CausalWindow,
     HoDFourierEncoder,
+    HygieneFlag,
     InMemoryFeed,
     InsufficientValidHistoryError,
     MacroCalendar,
@@ -948,4 +954,466 @@ def test_timesfm3_rejects_repo_local_weight_path(tmp_path: Path) -> None:
         TimesFM3Forecaster(TimesFM3Config(model_id="./weights/model.safetensors"))
     default_fc = TimesFM3Forecaster(TimesFM3Config(model_id="google/timesfm-3.0-pytorch"))
     assert default_fc.license_tag == "NON_COMMERCIAL_RESEARCH_ONLY"
+
+
+def test_future_mutation_oracle_quantile_reg_and_lightgbm() -> None:
+    """Seam S3: Future-Mutation Oracle, monotonicity, fallback & causal refit cache for QR/LGBM."""
+    # Start 230h before 2026-09-10T18:00Z so bar 230 is strictly post-cutoff (>= 2026-09-01Z)
+    # and all 4 Corsi HAR lags (1, 6, 24, 168) are active with 4 historical FOMC shocks in history.
+    fomc_target_utc = datetime(2026, 9, 10, 18, 0, tzinfo=UTC)
+    start_utc = fomc_target_utc - timedelta(hours=230)
+    n_bars = 245
+    fomc_indices = (174, 188, 202, 216, 230)
+
+    panel, calendar, timestamps = _build_synthetic_ar1_shock_panel(
+        start_utc=start_utc,
+        n_bars=n_bars,
+        fomc_indices=fomc_indices,
+        fomc_shock_size=2.5,
+        seed=2026,
+    )
+
+    qr_cal = QuantileRegForecaster(use_calendar=True, alpha=0.01, refit_every_n_bars=1)
+    lgbm_cal = LightGBMForecaster(
+        use_calendar=True,
+        n_estimators=15,
+        refit_every_n_bars=1,
+        seed=42,
+    )
+
+    # Seam 3 & ADR-0003 contracts: Apache-2.0 license and NO public fit() method.
+    for cls, inst in ((QuantileRegForecaster, qr_cal), (LightGBMForecaster, lgbm_cal)):
+        assert isinstance(inst, Forecaster)
+        assert inst.license_tag == "APACHE_2_0"
+        assert not hasattr(cls, "fit")
+        assert not hasattr(inst, "fit")
+        assert inst.fit_count == 0
+
+    spec_binary = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=None,
+        horizon=2,
+        encoder=BinarySpikeEncoder(),
+    )
+    spec_hod = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=None,
+        horizon=2,
+        encoder=HoDFourierEncoder(),
+    )
+
+    # 1. Future-Mutation Oracle on BOTH h=1 (origin=bar 230) and h=2 (origin=bar 229) with full Q=9
+    origin_h1 = timestamps[230]
+    origin_h2 = timestamps[229]
+    qr_h1_clean_bundle: ForecastBundle | None = None
+    for origin_ts in (origin_h1, origin_h2):
+        sched = DenseContiguousGrid(
+            start_utc=origin_ts,
+            end_utc=origin_ts + timedelta(hours=1),
+        )
+        mutated_panel = _mutate_future_targets(panel, origin_ts=origin_ts, factor=1000.0)
+
+        for fc in (qr_cal, lgbm_cal):
+            clean_run = run_rolling_forecasts(
+                panel, calendar=calendar, forecaster=fc, spec=spec_binary, schedule=sched
+            )
+            mut_run = run_rolling_forecasts(
+                mutated_panel, calendar=calendar, forecaster=fc, spec=spec_binary, schedule=sched
+            )
+
+            clean_b = clean_run.bundles[0]
+            mut_b = mut_run.bundles[0]
+            assert clean_b.license_tag == "APACHE_2_0"
+            assert clean_b.leakage_regime == "STRICT_POST_CUTOFF"
+            assert clean_b.values.shape == (2, 2, len(DEFAULT_QUANTILES))
+            assert np.all(np.isfinite(clean_b.values))
+            assert np.all(np.diff(clean_b.values, axis=-1) >= 0.0)
+
+            # Bit-identical invariance for BOTH h=1 and h=2 under 1000x future target corruption.
+            assert np.array_equal(clean_b.values, mut_b.values)
+            assert clean_b.values.tobytes() == mut_b.values.tobytes()
+
+            if fc is qr_cal and origin_ts == origin_h1:
+                qr_h1_clean_bundle = clean_b
+
+    # 2. use_calendar=False ignores macro spike channels identically under Binary vs HoD encoders
+    #    and QuantileReg(use_calendar=True) lifts ZN=F q50/q90 on the FOMC shock hour.
+    fast_q = (0.1, 0.5, 0.9)
+    sched_h1 = DenseContiguousGrid(start_utc=origin_h1, end_utc=origin_h1 + timedelta(hours=1))
+    qr_nocal = QuantileRegForecaster(use_calendar=False, alpha=0.01)
+    lgbm_nocal = LightGBMForecaster(use_calendar=False, n_estimators=15, seed=42)
+    for fc_nocal in (qr_nocal, lgbm_nocal):
+        run_bin = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=fc_nocal,
+            spec=spec_binary,
+            schedule=sched_h1,
+            quantiles=fast_q,
+        )
+        run_hod = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=fc_nocal,
+            spec=spec_hod,
+            schedule=sched_h1,
+            quantiles=fast_q,
+        )
+        assert run_bin.bundles[0].values.tobytes() == run_hod.bundles[0].values.tobytes()
+        if fc_nocal is qr_nocal:
+            assert qr_h1_clean_bundle is not None
+            zn_idx = qr_h1_clean_bundle.symbols.index("ZN=F")
+            assert qr_h1_clean_bundle.values[zn_idx, 0, DEFAULT_QUANTILES.index(0.5)] > (
+                run_bin.bundles[0].values[zn_idx, 0, 1] + 1.0
+            )
+            assert qr_h1_clean_bundle.values[zn_idx, 0, DEFAULT_QUANTILES.index(0.9)] > (
+                run_bin.bundles[0].values[zn_idx, 0, 2] + 1.0
+            )
+
+    # 3. Short-window empirical quantile fallback & masked-target hygiene exclusion
+    spec_short = ExperimentCellSpec(
+        panel_id=panel.spec.panel_id,
+        target="log_rv_gk",
+        context_len=6,
+        horizon=2,
+        encoder=BinarySpikeEncoder(),
+    )
+    for fc_short in (
+        QuantileRegForecaster(min_samples=10),
+        LightGBMForecaster(n_estimators=15, min_samples=10, seed=42),
+    ):
+        short_run = run_rolling_forecasts(
+            panel, calendar=calendar, forecaster=fc_short, spec=spec_short, schedule=sched_h1
+        )
+        short_vals = short_run.bundles[0].values
+        assert short_vals.shape == (2, 2, len(DEFAULT_QUANTILES))
+        assert np.all(np.isfinite(short_vals))
+        assert np.all(np.diff(short_vals, axis=-1) >= 0.0)
+
+    # Masked targets (< min_samples valid bars) must be excluded rather than fitted.
+    base_win = _make_synthetic_causal_window(n_assets=2, n_covariates=0, context_len=30, horizon=1)
+    masked_targets = np.full((2, 30), -10.0, dtype=np.float64)
+    masked_targets[:, 26:] = -2.0
+    masked_hygiene = np.full((2, 30), int(HygieneFlag.ROLL_GAP), dtype=np.uint16)
+    masked_hygiene[:, 26:] = int(HygieneFlag.OK)
+    masked_win = CausalWindow(
+        panel_id=base_win.panel_id,
+        origin_ts=base_win.origin_ts,
+        target_hours=base_win.target_hours,
+        target_kind=base_win.target_kind,
+        symbols=base_win.symbols,
+        past_targets=masked_targets,
+        past_hygiene=masked_hygiene,
+        past_covariates=base_win.past_covariates,
+        future_covariates=base_win.future_covariates,
+        covariate_names=base_win.covariate_names,
+        requested_context_len=30,
+        actual_context_len=30,
+        underfilled=False,
+        leakage_regime=base_win.leakage_regime,
+    )
+    for fc_mask in (
+        QuantileRegForecaster(min_samples=10),
+        LightGBMForecaster(n_estimators=10, min_samples=10, seed=42),
+    ):
+        b_mask = fc_mask.forecast_batch([masked_win], quantiles=fast_q)[0]
+        assert np.allclose(b_mask.values, -2.0, atol=1e-9)
+
+    # 4. LightGBM cross-asset panel_mean_rv sensitivity (identical asset-0 history, varied asset-1)
+    ctx_ca = 80
+    rng_ca = np.random.default_rng(7)
+    y1 = rng_ca.normal(-5.0, 4.0, size=ctx_ca)
+    y0 = np.empty(ctx_ca, dtype=np.float64)
+    y0[0] = -4.0
+    # Asset 0 is driven strictly by asset 1's prior bar (captured via panel_mean_rv_lag1).
+    y0[1:] = -4.0 + 0.5 * (y1[:-1] + 5.0) + rng_ca.normal(0.0, 0.05, size=ctx_ca - 1)
+    y1_high = y1.copy()
+    y1_low = y1.copy()
+    y1_high[-1] = 3.0
+    y1_low[-1] = -13.0
+    base_ca = _make_synthetic_causal_window(
+        n_assets=2, n_covariates=0, context_len=ctx_ca, horizon=1
+    )
+    win_ca_high = CausalWindow(
+        panel_id="ca_test",
+        origin_ts=base_ca.origin_ts,
+        target_hours=base_ca.target_hours,
+        target_kind=base_ca.target_kind,
+        symbols=base_ca.symbols,
+        past_targets=np.vstack((y0, y1_high)),
+        past_hygiene=base_ca.past_hygiene,
+        past_covariates=base_ca.past_covariates,
+        future_covariates=base_ca.future_covariates,
+        covariate_names=base_ca.covariate_names,
+        requested_context_len=ctx_ca,
+        actual_context_len=ctx_ca,
+        underfilled=False,
+        leakage_regime=base_ca.leakage_regime,
+    )
+    win_ca_low = CausalWindow(
+        panel_id="ca_test",
+        origin_ts=base_ca.origin_ts,
+        target_hours=base_ca.target_hours,
+        target_kind=base_ca.target_kind,
+        symbols=base_ca.symbols,
+        past_targets=np.vstack((y0, y1_low)),
+        past_hygiene=base_ca.past_hygiene,
+        past_covariates=base_ca.past_covariates,
+        future_covariates=base_ca.future_covariates,
+        covariate_names=base_ca.covariate_names,
+        requested_context_len=ctx_ca,
+        actual_context_len=ctx_ca,
+        underfilled=False,
+        leakage_regime=base_ca.leakage_regime,
+    )
+    lgbm_ca = LightGBMForecaster(use_calendar=False, n_estimators=20, min_child_samples=5, seed=42)
+    b_ca_high = lgbm_ca.forecast_batch([win_ca_high], quantiles=(0.5,))[0]
+    b_ca_low = lgbm_ca.forecast_batch([win_ca_low], quantiles=(0.5,))[0]
+    assert b_ca_high.values[0, 0, 0] > b_ca_low.values[0, 0, 0] + 1.5
+    # Own-asset QuantileRegForecaster is unaffected by asset 1's state when asset 0 is unchanged.
+    qr_ca = QuantileRegForecaster(use_calendar=False, alpha=0.01)
+    q_ca_high = qr_ca.forecast_batch([win_ca_high], quantiles=(0.5,))[0]
+    q_ca_low = qr_ca.forecast_batch([win_ca_low], quantiles=(0.5,))[0]
+    assert q_ca_high.values[0, 0, 0] == q_ca_low.values[0, 0, 0]
+
+    # 5. Strictly causal refit_every_n_bars=24 cache reuse + out-of-order & mutated-prefix safety
+    # 26 contiguous hourly origins: bars 200..225 -> refits at bar 200 and bar 224 (fit_count == 2)
+    dense_sched = DenseContiguousGrid(start_utc=timestamps[200], end_utc=timestamps[226])
+    mutated_at_225 = _mutate_future_targets(panel, origin_ts=timestamps[225], factor=1000.0)
+
+    for factory in (
+        lambda: QuantileRegForecaster(use_calendar=True, alpha=0.01, refit_every_n_bars=24),
+        lambda: LightGBMForecaster(
+            use_calendar=True, n_estimators=10, refit_every_n_bars=24, seed=42
+        ),
+    ):
+        fc_cached = factory()
+        cached_run = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=fc_cached,
+            spec=spec_binary,
+            schedule=dense_sched,
+            chunk_size=16,
+            quantiles=fast_q,
+        )
+        assert len(cached_run.bundles) == 26
+        assert fc_cached.fit_count == 2
+        for b in cached_run.bundles:
+            assert np.all(np.isfinite(b.values))
+            assert np.all(np.diff(b.values, axis=-1) >= 0.0)
+
+        # Future-Mutation Oracle with refit_every_n_bars=24: corrupting >= bar 225 leaves all
+        # 26 bundles (including bar 225 reusing the bar 224 model) bit-identical.
+        fc_cached_mut = factory()
+        cached_mut_run = run_rolling_forecasts(
+            mutated_at_225,
+            calendar=calendar,
+            forecaster=fc_cached_mut,
+            spec=spec_binary,
+            schedule=dense_sched,
+            chunk_size=16,
+            quantiles=fast_q,
+        )
+        assert fc_cached_mut.fit_count == 2
+        for b_clean, b_mut in zip(cached_run.bundles, cached_mut_run.bundles, strict=True):
+            assert b_clean.values.tobytes() == b_mut.values.tobytes()
+
+        # Out-of-order causality guard: fitting L=220 first MUST NOT be reused for earlier L=210!
+        fc_ooo = factory()
+        sched_220 = DenseContiguousGrid(start_utc=timestamps[220], end_utc=timestamps[221])
+        sched_210 = DenseContiguousGrid(start_utc=timestamps[210], end_utc=timestamps[211])
+        run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=fc_ooo,
+            spec=spec_binary,
+            schedule=sched_220,
+            quantiles=fast_q,
+        )
+        assert fc_ooo.fit_count == 1
+        ooo_210 = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=fc_ooo,
+            spec=spec_binary,
+            schedule=sched_210,
+            quantiles=fast_q,
+        )
+        assert fc_ooo.fit_count == 2
+
+        fc_fresh_210 = factory()
+        fresh_210 = run_rolling_forecasts(
+            panel,
+            calendar=calendar,
+            forecaster=fc_fresh_210,
+            spec=spec_binary,
+            schedule=sched_210,
+            quantiles=fast_q,
+        )
+        assert ooo_210.bundles[0].values.tobytes() == fresh_210.bundles[0].values.tobytes()
+
+        # Mutated-past isolation: altering past bars < 200 prevents cache hit on same forecaster.
+        past_mut_targets = {k: v.copy() for k, v in panel.targets.items()}
+        past_mut_targets["log_rv_gk"][:, :10] += 3.0
+        past_mut_panel = PanelDataset(
+            spec=panel.spec,
+            timestamps_utc=panel.timestamps_utc.copy(),
+            targets=past_mut_targets,
+            hygiene=panel.hygiene.copy(),
+            close=panel.close.copy(),
+            fingerprint=f"{panel.fingerprint}_past_mut",
+        )
+        sched_205 = DenseContiguousGrid(start_utc=timestamps[205], end_utc=timestamps[206])
+        fits_before = fc_cached.fit_count
+        run_rolling_forecasts(
+            past_mut_panel,
+            calendar=calendar,
+            forecaster=fc_cached,
+            spec=spec_binary,
+            schedule=sched_205,
+            quantiles=fast_q,
+        )
+        assert fc_cached.fit_count == fits_before + 1
+
+
+def test_timesfm25_and_chronos2_contracts_with_fake_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Seam S3: TimesFM25 & Chronos2 Apache-2.0 contract, univariate slicing, lazy imports."""
+    for cls, expected_model_id in (
+        (TimesFM25Forecaster, "google/timesfm-2.5-200m-pytorch"),
+        (Chronos2Forecaster, "amazon/chronos-2"),
+    ):
+        spy_requests: list[UnivariateFMRequest] = []
+
+        def _spy_backend(
+            req: UnivariateFMRequest,
+            _log: list[UnivariateFMRequest] = spy_requests,
+        ) -> np.ndarray:
+            _log.append(req)
+            last_val = float(req.targets[0, -1])
+            q_arr = np.asarray(req.quantiles, dtype=np.float64)
+            h_steps = np.arange(req.horizon, dtype=np.float64) * 0.1
+            return (
+                last_val
+                + h_steps[None, :, None]
+                + (q_arr[None, None, :] - 0.5)
+            )
+
+        fc = cls(model_backend=_spy_backend)
+        assert isinstance(fc, Forecaster)
+        assert fc.license_tag == "APACHE_2_0"
+        assert fc.model_id == expected_model_id
+        assert not hasattr(cls, "fit")
+        assert not hasattr(fc, "fit")
+
+        # Empty batch returns [] without touching backend or importing optional packages.
+        assert fc.forecast_batch([]) == []
+        assert len(spy_requests) == 0
+
+        # Multi-asset window -> strict univariate (1, L) float32 slicing in asset order.
+        win = _make_synthetic_causal_window(n_assets=4, n_covariates=5, context_len=128, horizon=3)
+        bundles = fc.forecast_batch([win])
+        assert len(bundles) == 1
+        assert len(spy_requests) == 4
+
+        for asset_idx, req in enumerate(spy_requests):
+            assert isinstance(req, UnivariateFMRequest)
+            assert req.targets.shape == (1, 128)
+            assert req.targets.dtype == np.float32
+            assert req.horizon == 3
+            assert req.quantiles == DEFAULT_QUANTILES
+            assert req.asset_index == asset_idx
+            assert req.symbol == win.symbols[asset_idx]
+            assert req.model_id == expected_model_id
+            assert np.allclose(req.targets[0], win.past_targets[asset_idx].astype(np.float32))
+
+        bundle = bundles[0]
+        assert bundle.license_tag == "APACHE_2_0"
+        assert bundle.leakage_regime == "STRICT_POST_CUTOFF"
+        assert bundle.values.shape == (4, 3, len(DEFAULT_QUANTILES))
+        assert np.all(np.isfinite(bundle.values))
+        assert np.all(np.diff(bundle.values, axis=-1) >= 0.0)
+        for asset_idx in range(4):
+            expected_q50_h1 = float(win.past_targets[asset_idx, -1].astype(np.float32))
+            assert math.isclose(bundle.values[asset_idx, 0, 4], expected_q50_h1, abs_tol=1e-5)
+
+        # Custom quantile subset (0.1, 0.5, 0.9) returns exact (A, H, 3) shape.
+        spy_requests.clear()
+        subset_bundles = fc.forecast_batch([win], quantiles=(0.1, 0.5, 0.9))
+        assert subset_bundles[0].values.shape == (4, 3, 3)
+        assert subset_bundles[0].quantiles == (0.1, 0.5, 0.9)
+        assert len(spy_requests) == 4
+        assert all(req.quantiles == (0.1, 0.5, 0.9) for req in spy_requests)
+
+        # Crossed quantiles are repaired & counted; NaN/inf raises NonFiniteForecastError.
+        def _crossed_backend(req: UnivariateFMRequest) -> np.ndarray:
+            arr = np.broadcast_to(
+                np.arange(1, len(req.quantiles) + 1, dtype=np.float64)[None, None, :],
+                (1, req.horizon, len(req.quantiles)),
+            ).copy()
+            if req.asset_index == 0:
+                arr[0, 0, 0], arr[0, 0, 1] = 3.0, 1.0
+            return arr
+
+        fc_crossed = cls(model_backend=_crossed_backend)
+        repaired = fc_crossed.forecast_batch([win])[0]
+        assert repaired.crossing_fixed_count == 1
+        assert np.all(np.diff(repaired.values, axis=-1) >= 0.0)
+
+        def _nan_backend(req: UnivariateFMRequest) -> np.ndarray:
+            arr = np.zeros((1, req.horizon, len(req.quantiles)), dtype=np.float64)
+            arr[0, 0, 0] = float("nan")
+            return arr
+
+        fc_nan = cls(model_backend=_nan_backend)
+        with pytest.raises(NonFiniteForecastError):
+            fc_nan.forecast_batch([win])
+
+        # End-to-end run_rolling_forecasts + Future-Mutation Oracle invariance.
+        start_utc = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+        panel, calendar, timestamps = _build_synthetic_ar1_shock_panel(
+            start_utc=start_utc, n_bars=40, fomc_indices=(25,)
+        )
+        spec_h2 = ExperimentCellSpec(
+            panel_id=panel.spec.panel_id,
+            target="log_rv_gk",
+            context_len=16,
+            horizon=2,
+            encoder=BinarySpikeEncoder(),
+        )
+        sched = DenseContiguousGrid(start_utc=timestamps[25], end_utc=timestamps[26])
+        clean_run = run_rolling_forecasts(
+            panel, calendar=calendar, forecaster=fc, spec=spec_h2, schedule=sched
+        )
+        mut_panel = _mutate_future_targets(panel, origin_ts=timestamps[25], factor=1000.0)
+        mut_run = run_rolling_forecasts(
+            mut_panel, calendar=calendar, forecaster=fc, spec=spec_h2, schedule=sched
+        )
+        assert clean_run.license_tag == "APACHE_2_0"
+        assert clean_run.bundles[0].values.shape == (2, 2, len(DEFAULT_QUANTILES))
+        assert clean_run.bundles[0].values.tobytes() == mut_run.bundles[0].values.tobytes()
+
+        # Default lazy backend does not import anything on init or empty batch.
+        lazy_fc = cls()
+        assert lazy_fc.forecast_batch([]) == []
+
+    # Tier-1 CI hygiene: torch, timesfm, chronos MUST remain absent from sys.modules.
+    assert "torch" not in sys.modules
+    assert "timesfm" not in sys.modules
+    assert "chronos" not in sys.modules
+
+    # Lazy ImportError when optional dependencies are absent and forecast_batch is non-empty.
+    win_small = _make_synthetic_causal_window(n_assets=2, n_covariates=0, context_len=16, horizon=2)
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "timesfm", None)
+    monkeypatch.setitem(sys.modules, "chronos", None)
+    with pytest.raises(ImportError, match="timesfm"):
+        TimesFM25Forecaster().forecast_batch([win_small])
+    with pytest.raises(ImportError, match="chronos"):
+        Chronos2Forecaster().forecast_batch([win_small])
+
 
