@@ -1,0 +1,41 @@
+{
+  "event_id": "2026-12-09_FOMC",
+  "horizon_step": 2,
+  "license_notice": "Apache-2.0 — static research benchmark record",
+  "license_tag": "APACHE_2_0",
+  "lock_id": "2026-12-09_FOMC__crypto_24x7__ilar_gk__log_har_hod_cal__ctx17279__native__h2",
+  "lock_sha256": "25d6e77cece2a6f19bb1a587c207fc07c8e79f915d23b80471ed64a1274682a4",
+  "panel_fingerprint": "8e371e9bbae947e906372a1e260df9cab4bc3a87693898b5d2c885cb8e56fb55",
+  "panel_id": "crypto_24x7",
+  "per_asset": {
+    "BTCUSDT": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.027026767009155423,
+      "q10": -15.072496412307324,
+      "q50": -14.721223699912308,
+      "q90": -14.39532061947084,
+      "realized": -14.665588289562395,
+      "shock_ratio": 1.6431089026257817
+    },
+    "ETHUSDT": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.02733744101765349,
+      "q10": -14.655485682212563,
+      "q50": -14.334696332738897,
+      "q90": -14.025295719615444,
+      "realized": -14.29867012979198,
+      "shock_ratio": 1.5858318067624797
+    }
+  },
+  "policy_name": "native",
+  "schema_version": "1.0",
+  "scored_at_utc": "2026-12-09T21:12:16.836239Z",
+  "sealed_at_utc": "2026-12-09T18:05:19.941655Z",
+  "sealed_before_target": true,
+  "sha256_verified": true,
+  "target_hour_utc": "2026-12-09T19:00:00Z",
+  "target_kind": "ilar_gk",
+  "weights_in_repo": false
+}
