@@ -1,0 +1,75 @@
+{
+  "actual_context_len": 8192,
+  "bundle_type": "CalibratedBundle",
+  "calibrator_name": "native",
+  "event_family": "FOMC",
+  "event_id": "2026-12-09_FOMC",
+  "event_known_before_utc": "2026-11-09T19:00:00Z",
+  "event_scheduled_utc": "2026-12-09T19:00:00Z",
+  "event_source_ref": "Federal Reserve FOMC Calendar 2026 (SEP)",
+  "forecaster_name": "timesfm3_mv",
+  "horizon_step": 2,
+  "leakage_regime": "LIVE_PREREGISTERED",
+  "license_notice": "timesfm-non-commercial-license-v1.0 — static research benchmark record only",
+  "license_tag": "NON_COMMERCIAL_RESEARCH_ONLY",
+  "lock_id": "2026-12-09_FOMC__crypto_24x7__log_rv_gk__timesfm3_mv__ctx8192__native__h2",
+  "origin_ts_utc": "2026-12-09T18:00:00Z",
+  "panel_id": "crypto_24x7",
+  "policy_name": "native",
+  "predictions": {
+    "BTCUSDT": {
+      "q10": -10.975462913513184,
+      "q50": -9.971896171569824,
+      "q90": -8.723994255065918,
+      "quantiles": {
+        "0.1": -10.975462913513184,
+        "0.2": -10.635380744934082,
+        "0.3": -10.39492416381836,
+        "0.4": -10.179815292358398,
+        "0.5": -9.971896171569824,
+        "0.6": -9.765100479125977,
+        "0.7": -9.519859313964844,
+        "0.8": -9.20779037475586,
+        "0.9": -8.723994255065918
+      }
+    },
+    "ETHUSDT": {
+      "q10": -11.108503341674805,
+      "q50": -10.08569049835205,
+      "q90": -8.763139724731445,
+      "quantiles": {
+        "0.1": -11.108503341674805,
+        "0.2": -10.767107963562012,
+        "0.3": -10.519767761230469,
+        "0.4": -10.297207832336426,
+        "0.5": -10.08569049835205,
+        "0.6": -9.869155883789062,
+        "0.7": -9.604216575622559,
+        "0.8": -9.270051956176758,
+        "0.9": -8.763139724731445
+      }
+    }
+  },
+  "quantiles": [
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7,
+    0.8,
+    0.9
+  ],
+  "schema_version": "1.0",
+  "sealed_at_utc": "2026-12-09T18:05:38.266390Z",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ],
+  "target_hour_utc": "2026-12-09T19:00:00Z",
+  "target_kind": "log_rv_gk",
+  "underfilled": false,
+  "warmup_used": false,
+  "weights_in_repo": false
+}

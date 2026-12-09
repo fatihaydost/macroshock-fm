@@ -1,0 +1,75 @@
+{
+  "actual_context_len": 17279,
+  "bundle_type": "CalibratedBundle",
+  "calibrator_name": "native",
+  "event_family": "FOMC",
+  "event_id": "2026-12-09_FOMC",
+  "event_known_before_utc": "2026-11-09T19:00:00Z",
+  "event_scheduled_utc": "2026-12-09T19:00:00Z",
+  "event_source_ref": "Federal Reserve FOMC Calendar 2026 (SEP)",
+  "forecaster_name": "log_har_hod_cal",
+  "horizon_step": 2,
+  "leakage_regime": "LIVE_PREREGISTERED",
+  "license_notice": "Apache-2.0 — static research benchmark record",
+  "license_tag": "APACHE_2_0",
+  "lock_id": "2026-12-09_FOMC__crypto_24x7__ilar_gk__log_har_hod_cal__ctx17279__native__h2",
+  "origin_ts_utc": "2026-12-09T18:00:00Z",
+  "panel_id": "crypto_24x7",
+  "policy_name": "native",
+  "predictions": {
+    "BTCUSDT": {
+      "q10": -15.072496412307324,
+      "q50": -14.721223699912308,
+      "q90": -14.39532061947084,
+      "quantiles": {
+        "0.1": -15.072496412307324,
+        "0.2": -14.94177379026367,
+        "0.3": -14.857444909466599,
+        "0.4": -14.78788368533514,
+        "0.5": -14.721223699912308,
+        "0.6": -14.657554996942007,
+        "0.7": -14.585428255868543,
+        "0.8": -14.505515085748725,
+        "0.9": -14.39532061947084
+      }
+    },
+    "ETHUSDT": {
+      "q10": -14.655485682212563,
+      "q50": -14.334696332738897,
+      "q90": -14.025295719615444,
+      "quantiles": {
+        "0.1": -14.655485682212563,
+        "0.2": -14.544358094545805,
+        "0.3": -14.465109305408873,
+        "0.4": -14.39823239028241,
+        "0.5": -14.334696332738897,
+        "0.6": -14.274700862602858,
+        "0.7": -14.210274690766845,
+        "0.8": -14.134930192232014,
+        "0.9": -14.025295719615444
+      }
+    }
+  },
+  "quantiles": [
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7,
+    0.8,
+    0.9
+  ],
+  "schema_version": "1.0",
+  "sealed_at_utc": "2026-12-09T18:05:19.941655Z",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ],
+  "target_hour_utc": "2026-12-09T19:00:00Z",
+  "target_kind": "ilar_gk",
+  "underfilled": false,
+  "warmup_used": false,
+  "weights_in_repo": false
+}

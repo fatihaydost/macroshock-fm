@@ -1,0 +1,75 @@
+{
+  "actual_context_len": 17279,
+  "bundle_type": "CalibratedBundle",
+  "calibrator_name": "native",
+  "event_family": "FOMC",
+  "event_id": "2026-12-09_FOMC",
+  "event_known_before_utc": "2026-11-09T19:00:00Z",
+  "event_scheduled_utc": "2026-12-09T19:00:00Z",
+  "event_source_ref": "Federal Reserve FOMC Calendar 2026 (SEP)",
+  "forecaster_name": "log_har_hod_cal",
+  "horizon_step": 2,
+  "leakage_regime": "LIVE_PREREGISTERED",
+  "license_notice": "Apache-2.0 — static research benchmark record",
+  "license_tag": "APACHE_2_0",
+  "lock_id": "2026-12-09_FOMC__crypto_24x7__log_rv_gk__log_har_hod_cal__ctx17279__native__h2",
+  "origin_ts_utc": "2026-12-09T18:00:00Z",
+  "panel_id": "crypto_24x7",
+  "policy_name": "native",
+  "predictions": {
+    "BTCUSDT": {
+      "q10": -8.707698527659824,
+      "q50": -7.633869724340233,
+      "q90": -6.291727878735777,
+      "quantiles": {
+        "0.1": -8.707698527659824,
+        "0.2": -8.349875097799563,
+        "0.3": -8.089203988383977,
+        "0.4": -7.854153040505001,
+        "0.5": -7.633869724340233,
+        "0.6": -7.392584631632829,
+        "0.7": -7.117162150529756,
+        "0.8": -6.7807572889214525,
+        "0.9": -6.291727878735777
+      }
+    },
+    "ETHUSDT": {
+      "q10": -8.770070330913892,
+      "q50": -7.7122747298527505,
+      "q90": -6.376936679083432,
+      "quantiles": {
+        "0.1": -8.770070330913892,
+        "0.2": -8.428536740763317,
+        "0.3": -8.17464854579284,
+        "0.4": -7.943041898541394,
+        "0.5": -7.7122747298527505,
+        "0.6": -7.481797464772526,
+        "0.7": -7.222790553299711,
+        "0.8": -6.886305681903531,
+        "0.9": -6.376936679083432
+      }
+    }
+  },
+  "quantiles": [
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7,
+    0.8,
+    0.9
+  ],
+  "schema_version": "1.0",
+  "sealed_at_utc": "2026-12-09T18:05:19.902402Z",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ],
+  "target_hour_utc": "2026-12-09T19:00:00Z",
+  "target_kind": "log_rv_gk",
+  "underfilled": false,
+  "warmup_used": false,
+  "weights_in_repo": false
+}

@@ -1,0 +1,75 @@
+{
+  "actual_context_len": 8192,
+  "bundle_type": "CalibratedBundle",
+  "calibrator_name": "ecc_pure",
+  "event_family": "FOMC",
+  "event_id": "2026-12-09_FOMC",
+  "event_known_before_utc": "2026-11-09T19:00:00Z",
+  "event_scheduled_utc": "2026-12-09T19:00:00Z",
+  "event_source_ref": "Federal Reserve FOMC Calendar 2026 (SEP)",
+  "forecaster_name": "timesfm3_mv",
+  "horizon_step": 2,
+  "leakage_regime": "LIVE_PREREGISTERED",
+  "license_notice": "timesfm-non-commercial-license-v1.0 — static research benchmark record only",
+  "license_tag": "NON_COMMERCIAL_RESEARCH_ONLY",
+  "lock_id": "2026-12-09_FOMC__crypto_24x7__ilar_gk__timesfm3_mv__ctx8192__ecc_pure__h2",
+  "origin_ts_utc": "2026-12-09T18:00:00Z",
+  "panel_id": "crypto_24x7",
+  "policy_name": "ecc_pure",
+  "predictions": {
+    "BTCUSDT": {
+      "q10": -15.206945540582833,
+      "q50": -15.107531547546387,
+      "q90": -14.568800215384348,
+      "quantiles": {
+        "0.1": -15.206945540582833,
+        "0.2": -15.206945540582833,
+        "0.3": -15.206945540582833,
+        "0.4": -15.172933578491211,
+        "0.5": -15.107531547546387,
+        "0.6": -15.043936729431152,
+        "0.7": -14.972845077514648,
+        "0.8": -14.889249801635742,
+        "0.9": -14.568800215384348
+      }
+    },
+    "ETHUSDT": {
+      "q10": -14.704110398844207,
+      "q50": -14.704110398844207,
+      "q90": -14.198250164146687,
+      "quantiles": {
+        "0.1": -14.704110398844207,
+        "0.2": -14.704110398844207,
+        "0.3": -14.704110398844207,
+        "0.4": -14.704110398844207,
+        "0.5": -14.704110398844207,
+        "0.6": -14.653834342956543,
+        "0.7": -14.584702491760254,
+        "0.8": -14.504371643066406,
+        "0.9": -14.198250164146687
+      }
+    }
+  },
+  "quantiles": [
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7,
+    0.8,
+    0.9
+  ],
+  "schema_version": "1.0",
+  "sealed_at_utc": "2026-12-09T18:28:59.731598Z",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ],
+  "target_hour_utc": "2026-12-09T19:00:00Z",
+  "target_kind": "ilar_gk",
+  "underfilled": false,
+  "warmup_used": false,
+  "weights_in_repo": false
+}
