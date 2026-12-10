@@ -1,0 +1,75 @@
+{
+  "actual_context_len": 8192,
+  "bundle_type": "CalibratedBundle",
+  "calibrator_name": "native",
+  "event_family": "CPI",
+  "event_id": "2026-12-10_CPI",
+  "event_known_before_utc": "2026-11-10T13:30:00Z",
+  "event_scheduled_utc": "2026-12-10T13:30:00Z",
+  "event_source_ref": "BLS CPI Schedule 2026 (Nov 2026 ref)",
+  "forecaster_name": "timesfm3_mv",
+  "horizon_step": 2,
+  "leakage_regime": "LIVE_PREREGISTERED",
+  "license_notice": "timesfm-non-commercial-license-v1.0 — static research benchmark record only",
+  "license_tag": "NON_COMMERCIAL_RESEARCH_ONLY",
+  "lock_id": "2026-12-10_CPI__crypto_24x7__ilar_gk__timesfm3_mv__ctx8192__native__h2",
+  "origin_ts_utc": "2026-12-10T12:00:00Z",
+  "panel_id": "crypto_24x7",
+  "policy_name": "native",
+  "predictions": {
+    "BTCUSDT": {
+      "q10": -15.421846389770508,
+      "q50": -15.095418930053711,
+      "q90": -14.755638122558594,
+      "quantiles": {
+        "0.1": -15.421846389770508,
+        "0.2": -15.30786418914795,
+        "0.3": -15.22864055633545,
+        "0.4": -15.160270690917969,
+        "0.5": -15.095418930053711,
+        "0.6": -15.032125473022461,
+        "0.7": -14.96135139465332,
+        "0.8": -14.877340316772461,
+        "0.9": -14.755638122558594
+      }
+    },
+    "ETHUSDT": {
+      "q10": -15.000858306884766,
+      "q50": -14.668785095214844,
+      "q90": -14.345490455627441,
+      "quantiles": {
+        "0.1": -15.000858306884766,
+        "0.2": -14.882913589477539,
+        "0.3": -14.8018798828125,
+        "0.4": -14.733070373535156,
+        "0.5": -14.668785095214844,
+        "0.6": -14.60626220703125,
+        "0.7": -14.537515640258789,
+        "0.8": -14.458209991455078,
+        "0.9": -14.345490455627441
+      }
+    }
+  },
+  "quantiles": [
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7,
+    0.8,
+    0.9
+  ],
+  "schema_version": "1.0",
+  "sealed_at_utc": "2026-12-10T12:05:54.653803Z",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ],
+  "target_hour_utc": "2026-12-10T13:00:00Z",
+  "target_kind": "ilar_gk",
+  "underfilled": false,
+  "warmup_used": false,
+  "weights_in_repo": false
+}

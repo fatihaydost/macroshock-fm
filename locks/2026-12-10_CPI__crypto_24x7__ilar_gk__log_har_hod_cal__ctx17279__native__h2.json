@@ -1,0 +1,75 @@
+{
+  "actual_context_len": 17279,
+  "bundle_type": "CalibratedBundle",
+  "calibrator_name": "native",
+  "event_family": "CPI",
+  "event_id": "2026-12-10_CPI",
+  "event_known_before_utc": "2026-11-10T13:30:00Z",
+  "event_scheduled_utc": "2026-12-10T13:30:00Z",
+  "event_source_ref": "BLS CPI Schedule 2026 (Nov 2026 ref)",
+  "forecaster_name": "log_har_hod_cal",
+  "horizon_step": 2,
+  "leakage_regime": "LIVE_PREREGISTERED",
+  "license_notice": "Apache-2.0 — static research benchmark record",
+  "license_tag": "APACHE_2_0",
+  "lock_id": "2026-12-10_CPI__crypto_24x7__ilar_gk__log_har_hod_cal__ctx17279__native__h2",
+  "origin_ts_utc": "2026-12-10T12:00:00Z",
+  "panel_id": "crypto_24x7",
+  "policy_name": "native",
+  "predictions": {
+    "BTCUSDT": {
+      "q10": -15.312351801116442,
+      "q50": -14.961548798231025,
+      "q90": -14.635759426039881,
+      "quantiles": {
+        "0.1": -15.312351801116442,
+        "0.2": -15.182119557225626,
+        "0.3": -15.097757856975482,
+        "0.4": -15.028225735249986,
+        "0.5": -14.961548798231025,
+        "0.6": -14.897892976031786,
+        "0.7": -14.82583416249809,
+        "0.8": -14.745884694780232,
+        "0.9": -14.635759426039881
+      }
+    },
+    "ETHUSDT": {
+      "q10": -14.805367507361483,
+      "q50": -14.484287616276443,
+      "q90": -14.174637487408326,
+      "quantiles": {
+        "0.1": -14.805367507361483,
+        "0.2": -14.693902786941738,
+        "0.3": -14.61466981623687,
+        "0.4": -14.548009601820738,
+        "0.5": -14.484287616276443,
+        "0.6": -14.424384650595806,
+        "0.7": -14.359974208235194,
+        "0.8": -14.2844116689339,
+        "0.9": -14.174637487408326
+      }
+    }
+  },
+  "quantiles": [
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7,
+    0.8,
+    0.9
+  ],
+  "schema_version": "1.0",
+  "sealed_at_utc": "2026-12-10T12:05:36.288854Z",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ],
+  "target_hour_utc": "2026-12-10T13:00:00Z",
+  "target_kind": "ilar_gk",
+  "underfilled": false,
+  "warmup_used": false,
+  "weights_in_repo": false
+}
