@@ -48,9 +48,11 @@ Three post-cutoff months give wide Wilson intervals, so `macroshock seal` writes
 
 | Event | Release (UTC) | Seal deadline (`h=2`) | Scope | Status |
 | --- | --- | --- | --- | --- |
-| `2026-12-04_NFP` | 2026-12-04 13:30 | `< 13:00` | CME + Crypto (20 locks) | Pending |
-| `2026-12-09_FOMC` | 2026-12-09 19:00 | `< 19:00` | CME + Crypto (20 locks) | Pending |
-| `2026-12-10_CPI` | 2026-12-10 13:30 | `< 13:00` | CME + Crypto (20 locks) | Pending |
+| `2026-12-04_NFP` | 2026-12-04 13:30 | `< 13:00` | CME + Crypto (20 locks) | Missed (not sealed) |
+| `2026-12-09_FOMC` | 2026-12-09 19:00 | `< 19:00` | CME + Crypto (20 locks) | Sealed 18:29Z (`0ce497a`) · Scored 20/20 `sha256_ok` (`73e11a0`) |
+| `2026-12-10_CPI` | 2026-12-10 13:30 | `< 13:00` | CME + Crypto (20 locks) | Sealed 12:29Z (`e2439d7`) · Scored 20/20 `sha256_ok` (`dfd146e`) |
+
+Across the 40 scored live locks (`n=2` events, 16 CME and 4 Crypto asset-hours per model; full JSON and `.scorecard.json` records in [locks/](locks/)), `TimesFM 3.0 ctx=8192 + ECC-Pure` led CME `ILaR` (`0.0498` Pinball q90, `15/16` hits vs `Log-HAR + Cal` `0.0689`, `14/16`), while native `TimesFM 3.0 ctx=8192` posted the lowest CME `Log-RV` Pinball (`0.1206`, `12/16` hits; `Log-HAR + Cal` `0.1484` at `14/16`, `ECC-Pure` `0.1770` at `14/16`). On Crypto, native TimesFM missed FOMC (`0/2`), and `ECC-Pure` restored `4/4` coverage across both targets (`ILaR` `0.0213` vs `Log-HAR` `0.0191`; `Log-RV` `0.1434` vs `0.1313`) at the cost of wider cold-start intervals on the milder CPI shock. With `n=2` live events, these locks serve as tamper-evident out-of-sample checks rather than a replacement for the post-cutoff benchmark above.
 
 ## Engineering and leakage controls
 
