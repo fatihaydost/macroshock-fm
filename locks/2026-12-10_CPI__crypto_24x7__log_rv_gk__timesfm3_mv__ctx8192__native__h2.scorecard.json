@@ -1,0 +1,41 @@
+{
+  "event_id": "2026-12-10_CPI",
+  "horizon_step": 2,
+  "license_notice": "timesfm-non-commercial-license-v1.0 — static research benchmark record only",
+  "license_tag": "NON_COMMERCIAL_RESEARCH_ONLY",
+  "lock_id": "2026-12-10_CPI__crypto_24x7__log_rv_gk__timesfm3_mv__ctx8192__native__h2",
+  "lock_sha256": "4465039ada695926f2ad99f146c4e44af5630dd1e203befe6816ebdaa6d5c53d",
+  "panel_fingerprint": "778ae0cfa4f0e22d58485cde7f2a8d1be8735100b7fd34a1b5bb1995e8223efa",
+  "panel_id": "crypto_24x7",
+  "per_asset": {
+    "BTCUSDT": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.0797325855765928,
+      "q10": -10.361818313598633,
+      "q50": -9.198528289794922,
+      "q90": -7.781375885009766,
+      "realized": -8.578701740775694,
+      "shock_ratio": 5.36690526531097
+    },
+    "ETHUSDT": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.040429205240137545,
+      "q10": -10.341529846191406,
+      "q50": -9.156675338745117,
+      "q90": -7.698490142822266,
+      "realized": -8.102782195223641,
+      "shock_ratio": 7.5812585533690715
+    }
+  },
+  "policy_name": "native",
+  "schema_version": "1.0",
+  "scored_at_utc": "2026-12-10T19:05:42.576114Z",
+  "sealed_at_utc": "2026-12-10T12:05:53.041515Z",
+  "sealed_before_target": true,
+  "sha256_verified": true,
+  "target_hour_utc": "2026-12-10T13:00:00Z",
+  "target_kind": "log_rv_gk",
+  "weights_in_repo": false
+}

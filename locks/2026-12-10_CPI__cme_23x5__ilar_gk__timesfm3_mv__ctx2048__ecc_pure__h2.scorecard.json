@@ -1,0 +1,101 @@
+{
+  "event_id": "2026-12-10_CPI",
+  "horizon_step": 2,
+  "license_notice": "timesfm-non-commercial-license-v1.0 — static research benchmark record only",
+  "license_tag": "NON_COMMERCIAL_RESEARCH_ONLY",
+  "lock_id": "2026-12-10_CPI__cme_23x5__ilar_gk__timesfm3_mv__ctx2048__ecc_pure__h2",
+  "lock_sha256": "705bb4949ca3350718bd3f902221563e24b8ca649daa11d6541b632d58fa2463",
+  "panel_fingerprint": "03f996c7d265383a1523c546d93a15e7a981d3b28a41f3c085c8068fef522614",
+  "panel_id": "cme_23x5",
+  "per_asset": {
+    "6E=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.05855937023080208,
+      "q10": -11.795083018993857,
+      "q50": -11.795083018993857,
+      "q90": -10.614926992905382,
+      "realized": -11.200520695213402,
+      "shock_ratio": 2.0719856737690034
+    },
+    "CL=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.008786308090023273,
+      "q10": -12.461098406249103,
+      "q50": -12.055421829223633,
+      "q90": -11.944613482268563,
+      "realized": -12.032476563168796,
+      "shock_ratio": 1.0394391407135208
+    },
+    "ES=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.07043361913865949,
+      "q10": -15.254030436449233,
+      "q50": -15.254030436449233,
+      "q90": -14.456499111902673,
+      "realized": -15.160835303289268,
+      "shock_ratio": 2.0414127908580735
+    },
+    "GC=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.06235974518933654,
+      "q10": -13.66501965655376,
+      "q50": -13.66501965655376,
+      "q90": -12.876149801710147,
+      "realized": -13.499747253603513,
+      "shock_ratio": 2.0368248952912067
+    },
+    "HG=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.01910967092566533,
+      "q10": -10.59534632960537,
+      "q50": -10.229179382324219,
+      "q90": -9.515574123289065,
+      "realized": -9.706670832545718,
+      "shock_ratio": 1.668078707733078
+    },
+    "NG=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.05116264397201621,
+      "q10": -10.32463051891375,
+      "q50": -9.92479133605957,
+      "q90": -9.728231445163345,
+      "realized": -10.239857884883508,
+      "shock_ratio": 0.7947670674721311
+    },
+    "NQ=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.05824422431890478,
+      "q10": -15.336679370299933,
+      "q50": -15.336679370299933,
+      "q90": -14.49902453563611,
+      "realized": -15.081466778825158,
+      "shock_ratio": 2.0143694143136646
+    },
+    "ZN=F": {
+      "hit_q90": true,
+      "hygiene_ok": true,
+      "pinball_q90": 0.1284409640035452,
+      "q10": -14.343301790683599,
+      "q50": -14.343301790683599,
+      "q90": -13.560008641291077,
+      "realized": -14.84441828132653,
+      "shock_ratio": 1.5159789239267165
+    }
+  },
+  "policy_name": "ecc_pure",
+  "schema_version": "1.0",
+  "scored_at_utc": "2026-12-10T19:05:42.532470Z",
+  "sealed_at_utc": "2026-12-10T12:08:31.246312Z",
+  "sealed_before_target": true,
+  "sha256_verified": true,
+  "target_hour_utc": "2026-12-10T13:00:00Z",
+  "target_kind": "ilar_gk",
+  "weights_in_repo": false
+}
